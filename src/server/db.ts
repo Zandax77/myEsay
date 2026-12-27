@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { APP_ROOT } from './env.ts';
 import type {
   AcademicYear,
   ActivityLog,
@@ -33,7 +34,7 @@ import type {
 
 const DATA_DIR = process.env.DATA_DIR?.trim()
   ? path.resolve(process.env.DATA_DIR.trim())
-  : path.resolve(process.cwd(), 'data');
+  : path.join(APP_ROOT, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const SQLITE_FILE = path.join(DATA_DIR, 'evaluaai.db');
 const LEGACY_JSON_FILE = path.join(DATA_DIR, 'db.json');
@@ -1021,6 +1022,17 @@ function getConnection(): DatabaseSync {
   });
   initSchema(sqliteConn);
   return sqliteConn;
+}
+
+export function closeDb(): void {
+  if (sqliteConn && sqliteConn.isOpen) {
+    try {
+      sqliteConn.close();
+    } catch {
+      // Ignore close error on shutdown
+    }
+    sqliteConn = null;
+  }
 }
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {

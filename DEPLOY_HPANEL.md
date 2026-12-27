@@ -67,3 +67,14 @@ pm2 start server.js --name evaluaai
 pm2 save
 ```
 Arahkan reverse proxy Nginx/LiteSpeed ke `http://127.0.0.1:3000` dengan HTTPS aktif (SSL Let's Encrypt / AutoSSL).
+
+---
+
+## 6. Antisipasi Masalah Umum di hPanel
+- **`node:sqlite` tidak ditemukan**: Pastikan versi Node.js di hPanel minimal **22.13+** (disarankan **22.18+** atau **24.x**). Node 18 dan 20 tidak memiliki modul bawaan `node:sqlite`.
+- **`npm run build` gagal saat `NODE_ENV=production`**: `esbuild`, `tailwindcss`, dan `vite-plugin-pwa` sudah dipindahkan ke `dependencies` agar tetap terpasang walaupun `npm install` dijalankan dengan `NODE_ENV=production`.
+- **Gunakan `npm install`, bukan `npm ci`**: Repositori ini belum menyertakan `package-lock.json`, jadi gunakan `npm install` sebagai perintah instalasi.
+- **Direktori kerja berbeda**: `server.js` otomatis membaca `.env`, `dist/`, dan folder default `data/` relatif terhadap lokasi file `server.js` (atau `DATA_DIR` bila ditentukan).
+- **Pembaruan PWA tidak langsung muncul**: Server sudah mengatur `no-cache, no-store` untuk `sw.js` dan `no-cache` untuk `manifest.webmanifest` serta `index.html`.
+- **Sesi login hilang saat restart server**: Jika Anda tidak mengisi `SESSION_SECRET`, kunci sesi dibuat acak di memori setiap restart; tambahkan `SESSION_SECRET` acak panjang langsung di Environment Variables hPanel bila ingin sesi tetap bertahan saat restart.
+

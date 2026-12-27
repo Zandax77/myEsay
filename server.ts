@@ -1,11 +1,11 @@
-import 'dotenv/config';
+import { APP_ROOT } from './src/server/env.ts';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import {
+  closeDb,
   getDb,
   getUploadDir,
   hashPassword,
@@ -41,7 +41,11 @@ import type {
 
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const rawPort = process.env.PORT?.trim();
+  const isNumericPort = Boolean(rawPort && /^\d+$/.test(rawPort));
+  const PORT: number | string = isNumericPort
+    ? Number(rawPort)
+    : rawPort || 3000;
 
   const verifyEnvAdminPasscode = (candidate: string): boolean => {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
@@ -2891,8 +2895,7 @@ async function startServer() {
     });
   });
 
-  const appRoot = path.dirname(fileURLToPath(import.meta.url));
-  const localDistPath = path.resolve(appRoot, 'dist');
+  const localDistPath = path.resolve(APP_ROOT, 'dist');
   const cwdDistPath = path.resolve(process.cwd(), 'dist');
   const distPath = fs.existsSync(path.join(localDistPath, 'index.html'))
     ? localDistPath
@@ -2926,11 +2929,42 @@ async function startServer() {
         `Folder build frontend tidak ditemukan di ${distPath}. Jalankan "npm run build" terlebih dahulu.`
       );
     }
+
+    // Ensure PWA manifest & service worker are never served stale or with wrong MIME type
+    app.get('/manifest.webmanifest', (_req, res) => {
+      const manifestFile = path.join(distPath, 'manifest.webmanifest');
+      if (!fs.existsSync(manifestFile)) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(manifestFile);
+    });
+
     app.use(
       '/assets',
       express.static(path.join(distPath, 'assets'), { maxAge: '7d', immutable: true })
     );
-    app.use(express.static(distPath, { maxAge: '1h' }));
+
+    app.use(
+      express.static(distPath, {
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            /^workbox-.*\.js$/i.test(base)
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (base === 'index.html' || base.endsWith('.webmanifest')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
@@ -2941,16 +2975,55 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server EvaluaAI berjalan di http://localhost:${PORT} (${isProduction ? 'production' : 'development'})`);
-  });
+  // Safe JSON error handler for malformed payloads, oversized uploads, or unexpected API errors
+  app.use(
+    (
+      err: { type?: string; status?: number; message?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (err?.type === 'entity.too.large' || err?.status === 413) {
+        res.status(413).json({ error: 'Ukuran data terlalu besar (maks. 6 MB).' });
+        return;
+      }
+      if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+        res.status(400).json({ error: 'Format data JSON tidak valid.' });
+        return;
+      }
+      console.error('Unhandled server error:', err?.message || err);
+      if (req.path.startsWith('/api/')) {
+        res.status(500).json({ error: 'Terjadi kesalahan pada server.' });
+        return;
+      }
+      res.status(500).send('Terjadi kesalahan pada server.');
+    }
+  );
+
+  const onListening = () => {
+    const label = typeof PORT === 'number' ? `http://localhost:${PORT}` : `socket ${PORT}`;
+    console.log(`Server EvaluaAI berjalan di ${label} (${isProduction ? 'production' : 'development'})`);
+  };
+  if (typeof PORT === 'number') {
+    httpServer.listen(PORT, '0.0.0.0', onListening);
+  } else {
+    httpServer.listen(PORT, onListening);
+  }
 
   const shutdown = (signal: string) => {
     console.log(`Menerima ${signal}, menutup server dengan aman...`);
     httpServer.close(() => {
+      closeDb();
       process.exit(0);
     });
-    setTimeout(() => process.exit(0), 5000).unref();
+    setTimeout(() => {
+      closeDb();
+      process.exit(0);
+    }, 5000).unref();
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
@@ -2958,5 +3031,6 @@ async function startServer() {
 
 startServer().catch((err) => {
   console.error('Gagal memulai server:', err);
+  closeDb();
   process.exit(1);
 });
