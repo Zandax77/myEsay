@@ -1,0 +1,8 @@
+{
+  "name": "EvaluaAI - Sistem Ujian Esai Berbasis AI",
+  "description": "Sistem ujian online berbasis web jawaban uraian (esai) dengan koreksi semantik otomatis, rubrik penilaian, verifikasi guru, dan analitik akademik untuk lingkungan sekolah SMK/SMA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
