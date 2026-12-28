@@ -84,6 +84,8 @@ export interface Exam {
   useToken: boolean;
   kkm: number;
   status: ExamStatus;
+  shuffleQuestions?: boolean;
+  autoSchedule?: boolean;
   createdAt: string;
 }
 
@@ -97,6 +99,40 @@ export interface Question {
   difficulty: DifficultyLevel;
   imageUrl?: string | null;
   imageCaption?: string;
+}
+
+export interface LearningMaterial {
+  id: string;
+  subjectId: string;
+  classId: string | null;
+  teacherId: string;
+  chapterNumber: number;
+  title: string;
+  description: string;
+  contentText: string;
+  sourceFileName: string | null;
+  sourceFileType: 'text' | 'txt' | 'md' | 'pdf' | 'docx';
+  isPublishedToStudents: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GeneratedQuestionDraft {
+  id: string;
+  prompt: string;
+  competencyIndicator: string;
+  difficulty: DifficultyLevel;
+  weight: number;
+  keyText: string;
+  mandatoryConcepts: string[];
+  alternativeTolerance: string;
+  allowSynonyms: boolean;
+  strictnessLevel: StrictnessLevel;
+  criteria: Array<{
+    name: string;
+    description: string;
+    weightPercent: number;
+  }>;
 }
 
 export interface AnswerKey {
@@ -153,6 +189,7 @@ export interface ExamAttempt {
   lastViolationType?: IntegrityViolationType | null;
   lastViolationAt?: string | null;
   integrityEvents?: IntegrityEvent[];
+  questionOrder?: string[];
 }
 
 export interface StudentAnswer {
@@ -277,6 +314,7 @@ export interface DatabaseSchema {
   answerKeys: AnswerKey[];
   gradingRubrics: GradingRubric[];
   rubricCriteria: RubricCriterion[];
+  learningMaterials: LearningMaterial[];
   examAttempts: ExamAttempt[];
   studentAnswers: StudentAnswer[];
   aiEvaluations: AiEvaluation[];
@@ -295,4 +333,8 @@ export interface EvaluationJobStatus {
   skipped: number;
   running: boolean;
   lastError: string | null;
+  retried?: number;
+  currentRetry?: number;
+  maxRetries?: number;
+  queuePosition?: number;
 }

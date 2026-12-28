@@ -19,6 +19,7 @@ import type {
   GradingRubric,
   IntegrityEvent,
   IntegrityViolationType,
+  LearningMaterial,
   PublicUser,
   Question,
   Role,
@@ -763,6 +764,49 @@ export function createInitialDatabase(): DatabaseSchema {
         createdAt: hoursAgo(12),
       },
     ],
+    learningMaterials: [
+      {
+        id: 'mat-bd-1',
+        subjectId: 'subj-bd',
+        classId: 'cls-xi-rpl-1',
+        teacherId: 'usr-teacher-1',
+        chapterNumber: 1,
+        title: 'Normalisasi & Relasi Tabel',
+        description: 'Ringkasan Primary Key, Foreign Key, serta tahapan normalisasi 1NF hingga 3NF.',
+        contentText:
+          'Basis data relasional menyimpan data dalam tabel yang saling terhubung melalui kunci.\n\n' +
+          '1. Primary Key (PK) adalah kolom atau gabungan kolom yang mengidentifikasi setiap baris secara unik. Nilai Primary Key tidak boleh NULL dan tidak boleh duplikat.\n' +
+          '2. Foreign Key (FK) adalah kolom pada tabel anak yang merujuk ke Primary Key pada tabel induk untuk menjaga integritas referensial antar tabel.\n' +
+          '3. Normalisasi bertujuan mengurangi redundansi data dan mencegah anomali insert, update, serta delete.\n' +
+          '- 1NF (First Normal Form): setiap sel bersifat atomik (tidak mengandung daftar multi-nilai) dan tidak ada kelompok kolom berulang.\n' +
+          '- 2NF (Second Normal Form): sudah memenuhi 1NF dan tidak ada ketergantungan parsial terhadap sebagian dari composite key.\n' +
+          '- 3NF (Third Normal Form): sudah memenuhi 2NF dan tidak ada ketergantungan transitif antar kolom non-kunci.',
+        sourceFileName: null,
+        sourceFileType: 'text',
+        isPublishedToStudents: true,
+        createdAt: hoursAgo(96),
+        updatedAt: hoursAgo(48),
+      },
+      {
+        id: 'mat-bio-1',
+        subjectId: 'subj-bio',
+        classId: 'cls-xii-mipa-1',
+        teacherId: 'usr-teacher-2',
+        chapterNumber: 1,
+        title: 'Respirasi Sel & Pembentukan ATP',
+        description: 'Tahapan glikolisis, siklus Krebs, dan rantai transpor elektron.',
+        contentText:
+          'Respirasi seluler aerob memecah glukosa (C₆H₁₂O₆) menggunakan oksigen (O₂) untuk menghasilkan energi dalam bentuk ATP, CO₂, dan H₂O.\n\n' +
+          '1. Glikolisis (Sitoplasma): memecah 1 molekul glukosa (6C) menjadi 2 asam piruvat (3C), menghasilkan hasil bersih 2 ATP dan 2 NADH.\n' +
+          '2. Dekarboksilasi Oksidatif & Siklus Krebs (Matriks Mitokondria): mengubah piruvat menjadi Asetil-KoA lalu dioksidasi sempurna menghasilkan CO₂, 2 ATP, 8 NADH, dan 2 FADH₂ per molekul glukosa.\n' +
+          '3. Rantai Transpor Elektron & Kemiosmosis (Krista Mitokondria): NADH dan FADH₂ mentransfer elektron hingga oksigen sebagai akseptor terakhir membentuk H₂O serta menghasilkan sebagian besar ATP (sekitar 32–34 ATP).',
+        sourceFileName: null,
+        sourceFileType: 'text',
+        isPublishedToStudents: true,
+        createdAt: hoursAgo(120),
+        updatedAt: hoursAgo(72),
+      },
+    ],
   };
 }
 
@@ -859,6 +903,8 @@ function initSchema(conn: DatabaseSync): void {
       use_token INTEGER NOT NULL DEFAULT 1,
       kkm REAL NOT NULL DEFAULT 75,
       status TEXT NOT NULL,
+      shuffle_questions INTEGER NOT NULL DEFAULT 0,
+      auto_schedule INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
@@ -912,7 +958,8 @@ function initSchema(conn: DatabaseSync): void {
       tab_leave_count INTEGER NOT NULL DEFAULT 0,
       last_violation_type TEXT,
       last_violation_at TEXT,
-      integrity_events_json TEXT NOT NULL DEFAULT '[]'
+      integrity_events_json TEXT NOT NULL DEFAULT '[]',
+      question_order_json TEXT NOT NULL DEFAULT '[]'
     );
 
     CREATE TABLE IF NOT EXISTS student_answers (
@@ -998,12 +1045,46 @@ function initSchema(conn: DatabaseSync): void {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS learning_materials (
+      id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL,
+      class_id TEXT,
+      teacher_id TEXT NOT NULL,
+      chapter_number INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      content_text TEXT NOT NULL,
+      source_file_name TEXT,
+      source_file_type TEXT NOT NULL,
+      is_published_to_students INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_users_role ON users(role_id);
     CREATE INDEX IF NOT EXISTS idx_questions_exam ON questions(exam_id);
     CREATE INDEX IF NOT EXISTS idx_attempts_exam_student ON exam_attempts(exam_id, student_id);
     CREATE INDEX IF NOT EXISTS idx_answers_attempt_question ON student_answers(attempt_id, question_id);
     CREATE INDEX IF NOT EXISTS idx_results_exam_student ON exam_results(exam_id, student_id);
+    CREATE INDEX IF NOT EXISTS idx_materials_subject ON learning_materials(subject_id);
   `);
+
+  // Safe idempotent column migrations for existing databases
+  const examCols = new Set(
+    (conn.prepare('PRAGMA table_info(exams)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!examCols.has('shuffle_questions')) {
+    conn.exec('ALTER TABLE exams ADD COLUMN shuffle_questions INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!examCols.has('auto_schedule')) {
+    conn.exec('ALTER TABLE exams ADD COLUMN auto_schedule INTEGER NOT NULL DEFAULT 0');
+  }
+  const attemptCols = new Set(
+    (conn.prepare('PRAGMA table_info(exam_attempts)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!attemptCols.has('question_order_json')) {
+    conn.exec("ALTER TABLE exam_attempts ADD COLUMN question_order_json TEXT NOT NULL DEFAULT '[]'");
+  }
 }
 
 function getConnection(): DatabaseSync {
@@ -1050,6 +1131,7 @@ function writeSnapshotToSqlite(conn: DatabaseSync, db: DatabaseSchema): void {
     conn.exec(`
       DELETE FROM activity_logs;
       DELETE FROM ai_usage_logs;
+      DELETE FROM learning_materials;
       DELETE FROM exam_results;
       DELETE FROM teacher_reviews;
       DELETE FROM ai_evaluations;
@@ -1161,8 +1243,9 @@ function writeSnapshotToSqlite(conn: DatabaseSync, db: DatabaseSchema): void {
       `INSERT INTO exams (
         id, title, exam_type, subject_id, class_id, department_id,
         academic_year_id, teacher_id, start_at, end_at, duration_minutes,
-        question_count, token_code, use_token, kkm, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        question_count, token_code, use_token, kkm, status,
+        shuffle_questions, auto_schedule, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const ex of db.exams) {
       insExam.run(
@@ -1182,6 +1265,8 @@ function writeSnapshotToSqlite(conn: DatabaseSync, db: DatabaseSchema): void {
         ex.useToken ? 1 : 0,
         ex.kkm,
         ex.status,
+        ex.shuffleQuestions ? 1 : 0,
+        ex.autoSchedule ? 1 : 0,
         ex.createdAt
       );
     }
@@ -1241,8 +1326,9 @@ function writeSnapshotToSqlite(conn: DatabaseSync, db: DatabaseSchema): void {
       `INSERT INTO exam_attempts (
         id, exam_id, student_id, started_at, submitted_at, status,
         auto_submitted, last_saved_at, violation_count, tab_leave_count,
-        last_violation_type, last_violation_at, integrity_events_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        last_violation_type, last_violation_at, integrity_events_json,
+        question_order_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const at of db.examAttempts) {
       insAttempt.run(
@@ -1258,7 +1344,8 @@ function writeSnapshotToSqlite(conn: DatabaseSync, db: DatabaseSchema): void {
         at.tabLeaveCount ?? 0,
         at.lastViolationType ?? null,
         at.lastViolationAt ?? null,
-        JSON.stringify(at.integrityEvents ?? [])
+        JSON.stringify(at.integrityEvents ?? []),
+        JSON.stringify(at.questionOrder ?? [])
       );
     }
 
@@ -1399,6 +1486,31 @@ function writeSnapshotToSqlite(conn: DatabaseSync, db: DatabaseSchema): void {
       );
     }
 
+    const insMat = conn.prepare(
+      `INSERT INTO learning_materials (
+        id, subject_id, class_id, teacher_id, chapter_number, title,
+        description, content_text, source_file_name, source_file_type,
+        is_published_to_students, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const m of db.learningMaterials ?? []) {
+      insMat.run(
+        m.id,
+        m.subjectId,
+        m.classId ?? null,
+        m.teacherId,
+        m.chapterNumber,
+        m.title,
+        m.description,
+        m.contentText,
+        m.sourceFileName ?? null,
+        m.sourceFileType,
+        m.isPublishedToStudents ? 1 : 0,
+        m.createdAt,
+        m.updatedAt
+      );
+    }
+
     conn.exec('COMMIT');
   } catch (err) {
     conn.exec('ROLLBACK');
@@ -1527,6 +1639,8 @@ function readSnapshotFromSqlite(conn: DatabaseSync): DatabaseSchema {
       useToken: Boolean(ex.use_token),
       kkm: Number(ex.kkm),
       status: String(ex.status) as Exam['status'],
+      shuffleQuestions: Boolean(ex.shuffle_questions),
+      autoSchedule: Boolean(ex.auto_schedule),
       createdAt: String(ex.created_at),
     }));
 
@@ -1598,6 +1712,7 @@ function readSnapshotFromSqlite(conn: DatabaseSync): DatabaseSchema {
         : null,
       lastViolationAt: at.last_violation_at ? String(at.last_violation_at) : null,
       integrityEvents: safeJsonParse<IntegrityEvent[]>(at.integrity_events_json, []),
+      questionOrder: safeJsonParse<string[]>(at.question_order_json, []),
     }));
 
   const studentAnswers: StudentAnswer[] = conn
@@ -1701,6 +1816,25 @@ function readSnapshotFromSqlite(conn: DatabaseSync): DatabaseSchema {
       createdAt: String(act.created_at),
     }));
 
+  const learningMaterials: LearningMaterial[] = conn
+    .prepare('SELECT * FROM learning_materials ORDER BY subject_id ASC, chapter_number ASC, rowid ASC')
+    .all()
+    .map((m) => ({
+      id: String(m.id),
+      subjectId: String(m.subject_id),
+      classId: m.class_id ? String(m.class_id) : null,
+      teacherId: String(m.teacher_id),
+      chapterNumber: Number(m.chapter_number),
+      title: String(m.title),
+      description: String(m.description),
+      contentText: String(m.content_text),
+      sourceFileName: m.source_file_name ? String(m.source_file_name) : null,
+      sourceFileType: String(m.source_file_type) as LearningMaterial['sourceFileType'],
+      isPublishedToStudents: Boolean(m.is_published_to_students),
+      createdAt: String(m.created_at),
+      updatedAt: String(m.updated_at),
+    }));
+
   return {
     portalBootstrapped: Boolean(settingsRow.portal_bootstrapped),
     aiSettings,
@@ -1716,6 +1850,7 @@ function readSnapshotFromSqlite(conn: DatabaseSync): DatabaseSchema {
     answerKeys,
     gradingRubrics,
     rubricCriteria,
+    learningMaterials,
     examAttempts,
     studentAnswers,
     aiEvaluations,
@@ -1829,6 +1964,7 @@ export function wipeAllData(options: {
     answerKeys: [],
     gradingRubrics: [],
     rubricCriteria: [],
+    learningMaterials: [],
     examAttempts: [],
     studentAnswers: [],
     aiEvaluations: [],

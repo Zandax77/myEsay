@@ -25,17 +25,22 @@ import {
 import {
   enqueueExamAiEvaluation,
   evaluateSingleAnswer,
+  generateQuestionsFromMaterials,
   getJobStatus,
   recalculateAttemptResult,
 } from './src/server/aiGrader.ts';
+import { extractMaterialTextFromBase64 } from './src/server/materialExtractor.ts';
 import type {
   AcademicYear,
   Department,
+  DifficultyLevel,
   Exam,
   IntegrityViolationType,
+  LearningMaterial,
   Question,
   RoleName,
   SchoolClass,
+  StrictnessLevel,
   Subject,
 } from './src/shared/types.ts';
 
@@ -276,6 +281,9 @@ async function startServer() {
     for (const u of db.users) {
       if (u.classId && classIds.has(u.classId)) u.classId = null;
     }
+    for (const m of db.learningMaterials) {
+      if (m.classId && classIds.has(m.classId)) m.classId = null;
+    }
     return { deletedClasses: beforeClasses - db.classes.length, deletedExams };
   };
 
@@ -287,6 +295,7 @@ async function startServer() {
     const beforeSubjects = db.subjects.length;
     const deletedExams = deleteExamsCascade(db, examIds);
     db.subjects = db.subjects.filter((s) => !subjectIds.has(s.id));
+    db.learningMaterials = db.learningMaterials.filter((m) => !subjectIds.has(m.subjectId));
     return { deletedSubjects: beforeSubjects - db.subjects.length, deletedExams };
   };
 
@@ -311,7 +320,7 @@ async function startServer() {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '8mb' }));
 
   const UPLOAD_DIR = getUploadDir();
   if (!fs.existsSync(UPLOAD_DIR)) {
@@ -1603,8 +1612,90 @@ async function startServer() {
   // =========================================================================
   // 3. EXAMS, QUESTIONS & RUBRICS (TEACHER & ADMIN + SCOPED STUDENT)
   // =========================================================================
+  const shuffleIds = (ids: string[]): string[] => {
+    const arr = [...ids];
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  };
+
+  const generateExamToken = (): string => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    for (let i = 0; i < 6; i++) {
+      code += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    return code;
+  };
+
+  const syncExamSchedules = (dbArg?: ReturnType<typeof getDb>): boolean => {
+    const db = dbArg ?? getDb();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let changed = false;
+    const autoClosedExamIds: string[] = [];
+
+    for (const ex of db.exams) {
+      if (!ex.autoSchedule) continue;
+      if (ex.status === 'draft' || ex.status === 'results_published') continue;
+      const startMs = Date.parse(ex.startAt);
+      const endMs = Date.parse(ex.endAt);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
+
+      if (nowMs >= startMs && nowMs < endMs && ex.status === 'published') {
+        ex.status = 'ongoing';
+        changed = true;
+      } else if (nowMs >= endMs && (ex.status === 'published' || ex.status === 'ongoing')) {
+        ex.status = 'finished';
+        changed = true;
+        autoClosedExamIds.push(ex.id);
+
+        // Auto-submit any lingering in-progress attempts for this closed exam
+        const examQuestions = db.questions.filter((q) => q.examId === ex.id);
+        const lingeringAttempts = db.examAttempts.filter(
+          (a) => a.examId === ex.id && a.status === 'in_progress'
+        );
+        for (const att of lingeringAttempts) {
+          for (const q of examQuestions) {
+            const existing = db.studentAnswers.find(
+              (a) => a.attemptId === att.id && a.questionId === q.id
+            );
+            if (!existing) {
+              db.studentAnswers.push({
+                id: newId('ans'),
+                attemptId: att.id,
+                questionId: q.id,
+                answerText: '',
+                wordCount: 0,
+                updatedAt: nowIso,
+                correctionStatus: 'belum_dikoreksi',
+              });
+            }
+          }
+          att.status = 'submitted';
+          att.autoSubmitted = true;
+          att.submittedAt = nowIso;
+          att.lastSavedAt = nowIso;
+        }
+      }
+    }
+
+    if (changed) {
+      saveDb(db);
+      if (db.aiSettings.autoGradeOnSubmit && autoClosedExamIds.length > 0) {
+        for (const closedId of autoClosedExamIds) {
+          enqueueExamAiEvaluation(closedId, false);
+        }
+      }
+    }
+    return changed;
+  };
+
   app.get('/api/exams', requireAuth, (req: AuthedRequest, res) => {
     const db = getDb();
+    syncExamSchedules(db);
     const user = req.currentUser!;
 
     let list = db.exams;
@@ -1669,6 +1760,18 @@ async function startServer() {
       return;
     }
 
+    const startAt = typeof body.startAt === 'string' && body.startAt.trim() ? body.startAt.trim() : new Date().toISOString();
+    const endAt = typeof body.endAt === 'string' && body.endAt.trim() ? body.endAt.trim() : new Date(Date.now() + 24 * 3600_000).toISOString();
+    const autoSchedule = Boolean(body.autoSchedule);
+    if (autoSchedule) {
+      const sMs = Date.parse(startAt);
+      const eMs = Date.parse(endAt);
+      if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs <= sMs) {
+        res.status(400).json({ error: 'Untuk jadwal otomatis, waktu selesai harus setelah waktu mulai.' });
+        return;
+      }
+    }
+
     const exam: Exam = {
       id: newId('exam'),
       title: body.title.trim(),
@@ -1678,18 +1781,21 @@ async function startServer() {
       departmentId: body.departmentId,
       academicYearId: body.academicYearId,
       teacherId: req.currentUser!.roleName === 'teacher' ? req.currentUser!.id : body.teacherId || req.currentUser!.id,
-      startAt: body.startAt || new Date().toISOString(),
-      endAt: body.endAt || new Date(Date.now() + 24 * 3600_000).toISOString(),
+      startAt,
+      endAt,
       durationMinutes: Number(body.durationMinutes) || 60,
       questionCount: 0,
-      tokenCode: (body.tokenCode || 'UJIAN26').trim().toUpperCase(),
+      tokenCode: (body.tokenCode || generateExamToken()).trim().toUpperCase(),
       useToken: body.useToken !== undefined ? Boolean(body.useToken) : true,
       kkm: Number(body.kkm) || 75,
-      status: body.status || 'ongoing',
+      status: body.status || (autoSchedule ? 'published' : 'ongoing'),
+      shuffleQuestions: Boolean(body.shuffleQuestions),
+      autoSchedule,
       createdAt: new Date().toISOString(),
     };
 
     db.exams.unshift(exam);
+    syncExamSchedules(db);
     logActivity(db, req.currentUser!, 'CREATE_EXAM', 'exam', exam.id, `Membuat ujian: ${exam.title}`);
     saveDb(db);
     res.status(201).json({ exam });
@@ -1708,6 +1814,18 @@ async function startServer() {
     }
 
     const patch = req.body as Partial<Exam>;
+    const nextStartAt = typeof patch.startAt === 'string' && patch.startAt.trim() ? patch.startAt.trim() : exam.startAt;
+    const nextEndAt = typeof patch.endAt === 'string' && patch.endAt.trim() ? patch.endAt.trim() : exam.endAt;
+    const nextAutoSchedule = patch.autoSchedule !== undefined ? Boolean(patch.autoSchedule) : Boolean(exam.autoSchedule);
+    if (nextAutoSchedule) {
+      const sMs = Date.parse(nextStartAt);
+      const eMs = Date.parse(nextEndAt);
+      if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs <= sMs) {
+        res.status(400).json({ error: 'Untuk jadwal otomatis, waktu selesai harus setelah waktu mulai.' });
+        return;
+      }
+    }
+
     if (patch.title) exam.title = patch.title.trim();
     if (patch.examType) exam.examType = patch.examType;
     if (patch.subjectId && db.subjects.some((s) => s.id === patch.subjectId)) {
@@ -1733,19 +1851,342 @@ async function startServer() {
     if (patch.kkm !== undefined) exam.kkm = Number(patch.kkm);
     if (patch.tokenCode !== undefined) exam.tokenCode = patch.tokenCode.trim().toUpperCase();
     if (patch.useToken !== undefined) exam.useToken = Boolean(patch.useToken);
+    if (patch.shuffleQuestions !== undefined) exam.shuffleQuestions = Boolean(patch.shuffleQuestions);
+    exam.autoSchedule = nextAutoSchedule;
+    exam.startAt = nextStartAt;
+    exam.endAt = nextEndAt;
     if (
       patch.status &&
       ['draft', 'published', 'ongoing', 'finished', 'results_published'].includes(patch.status)
     ) {
       exam.status = patch.status;
     }
-    if (patch.startAt) exam.startAt = patch.startAt;
-    if (patch.endAt) exam.endAt = patch.endAt;
 
+    syncExamSchedules(db);
     logActivity(db, req.currentUser!, 'UPDATE_EXAM', 'exam', exam.id, `Memperbarui ujian ${exam.title} (Status: ${exam.status})`);
     saveDb(db);
     res.json({ exam });
   });
+
+  // One-click clone exam (with all questions, answer keys, rubrics, criteria & optional image reuse)
+  app.post('/api/exams/:id/clone', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const db = getDb();
+    const user = req.currentUser!;
+    const source = db.exams.find((e) => e.id === req.params.id);
+    if (!source) {
+      res.status(404).json({ error: 'Ujian sumber tidak ditemukan.' });
+      return;
+    }
+    if (user.roleName === 'teacher' && source.teacherId !== user.id) {
+      res.status(403).json({ error: 'Anda hanya dapat menyalin ujian yang Anda buat.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<Exam>;
+    const targetClassId =
+      body.classId && db.classes.some((c) => c.id === body.classId) ? body.classId : source.classId;
+    const targetClass = db.classes.find((c) => c.id === targetClassId);
+    const targetDeptId =
+      body.departmentId && db.departments.some((d) => d.id === body.departmentId)
+        ? body.departmentId
+        : targetClass?.departmentId ?? source.departmentId;
+    const targetSubjectId =
+      body.subjectId && db.subjects.some((s) => s.id === body.subjectId)
+        ? body.subjectId
+        : source.subjectId;
+    const targetAyId =
+      body.academicYearId && db.academicYears.some((a) => a.id === body.academicYearId)
+        ? body.academicYearId
+        : source.academicYearId;
+
+    const startAt =
+      typeof body.startAt === 'string' && body.startAt.trim()
+        ? body.startAt.trim()
+        : new Date().toISOString();
+    const endAt =
+      typeof body.endAt === 'string' && body.endAt.trim()
+        ? body.endAt.trim()
+        : new Date(Date.now() + 24 * 3600_000).toISOString();
+    const autoSchedule = body.autoSchedule !== undefined ? Boolean(body.autoSchedule) : Boolean(source.autoSchedule);
+    if (autoSchedule) {
+      const sMs = Date.parse(startAt);
+      const eMs = Date.parse(endAt);
+      if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs <= sMs) {
+        res.status(400).json({ error: 'Untuk jadwal otomatis, waktu selesai harus setelah waktu mulai.' });
+        return;
+      }
+    }
+
+    const allowedStatus: Exam['status'][] = ['draft', 'published', 'ongoing'];
+    const targetStatus: Exam['status'] =
+      body.status && allowedStatus.includes(body.status) ? body.status : 'draft';
+
+    const newExam: Exam = {
+      id: newId('exam'),
+      title: (typeof body.title === 'string' && body.title.trim()) || `${source.title} (Salinan)`,
+      examType: body.examType || source.examType,
+      subjectId: targetSubjectId,
+      classId: targetClassId,
+      departmentId: targetDeptId,
+      academicYearId: targetAyId,
+      teacherId: user.roleName === 'teacher' ? user.id : body.teacherId || source.teacherId,
+      startAt,
+      endAt,
+      durationMinutes: Number(body.durationMinutes) || source.durationMinutes,
+      questionCount: 0,
+      tokenCode: (typeof body.tokenCode === 'string' && body.tokenCode.trim()
+        ? body.tokenCode.trim()
+        : generateExamToken()
+      ).toUpperCase(),
+      useToken: body.useToken !== undefined ? Boolean(body.useToken) : source.useToken,
+      kkm: body.kkm !== undefined ? Number(body.kkm) : source.kkm,
+      status: targetStatus,
+      shuffleQuestions:
+        body.shuffleQuestions !== undefined
+          ? Boolean(body.shuffleQuestions)
+          : Boolean(source.shuffleQuestions),
+      autoSchedule,
+      createdAt: new Date().toISOString(),
+    };
+
+    const sourceQuestions = db.questions
+      .filter((q) => q.examId === source.id)
+      .sort((a, b) => a.number - b.number);
+
+    let copiedCount = 0;
+    for (const sq of sourceQuestions) {
+      copiedCount += 1;
+      const nqId = newId('q');
+      db.questions.push({
+        id: nqId,
+        examId: newExam.id,
+        number: copiedCount,
+        prompt: sq.prompt,
+        weight: sq.weight,
+        competencyIndicator: sq.competencyIndicator,
+        difficulty: sq.difficulty,
+        imageUrl: sq.imageUrl ?? null,
+        imageCaption: sq.imageCaption ?? '',
+      });
+
+      const sak = db.answerKeys.find((k) => k.questionId === sq.id);
+      if (sak) {
+        db.answerKeys.push({
+          id: newId('ak'),
+          questionId: nqId,
+          keyText: sak.keyText,
+          mandatoryConcepts: [...(sak.mandatoryConcepts ?? [])],
+          alternativeTolerance: sak.alternativeTolerance ?? '',
+          allowSynonyms: sak.allowSynonyms !== false,
+        });
+      }
+
+      const srub = db.gradingRubrics.find((r) => r.questionId === sq.id);
+      if (srub) {
+        const nrubId = newId('rub');
+        db.gradingRubrics.push({
+          id: nrubId,
+          questionId: nqId,
+          title: `Rubrik Soal ${copiedCount}`,
+          maxScore: sq.weight,
+          strictnessLevel: srub.strictnessLevel,
+        });
+        const scrit = db.rubricCriteria.filter((c) => c.rubricId === srub.id);
+        for (const c of scrit) {
+          db.rubricCriteria.push({
+            id: newId('crit'),
+            rubricId: nrubId,
+            name: c.name,
+            description: c.description,
+            weightPercent: c.weightPercent,
+          });
+        }
+      }
+    }
+
+    newExam.questionCount = copiedCount;
+    db.exams.unshift(newExam);
+    syncExamSchedules(db);
+    logActivity(
+      db,
+      user,
+      'CLONE_EXAM',
+      'exam',
+      newExam.id,
+      `Menyalin ujian "${source.title}" ke "${newExam.title}" (${copiedCount} soal)`
+    );
+    saveDb(db);
+    res.status(201).json({ exam: newExam, copiedQuestions: copiedCount });
+  });
+
+  // Cross-exam reusable Question Bank
+  app.get('/api/question-bank', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const db = getDb();
+    const user = req.currentUser!;
+    const subjectId = typeof req.query.subjectId === 'string' ? req.query.subjectId.trim() : '';
+    const excludeExamId =
+      typeof req.query.excludeExamId === 'string' ? req.query.excludeExamId.trim() : '';
+    const difficulty = typeof req.query.difficulty === 'string' ? req.query.difficulty.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+    const allowedExams = db.exams.filter((e) =>
+      user.roleName === 'admin' ? true : e.teacherId === user.id
+    );
+    const examMap = new Map(allowedExams.map((e) => [e.id, e]));
+
+    const items = db.questions
+      .filter((q) => {
+        const ex = examMap.get(q.examId);
+        if (!ex) return false;
+        if (excludeExamId && ex.id === excludeExamId) return false;
+        if (subjectId && ex.subjectId !== subjectId) return false;
+        if (difficulty && q.difficulty !== difficulty) return false;
+        if (search) {
+          const hay = `${q.prompt} ${q.competencyIndicator} ${ex.title}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      })
+      .map((q) => {
+        const ex = examMap.get(q.examId)!;
+        const subj = db.subjects.find((s) => s.id === ex.subjectId);
+        const cls = db.classes.find((c) => c.id === ex.classId);
+        const ay = db.academicYears.find((a) => a.id === ex.academicYearId);
+        const ak = db.answerKeys.find((k) => k.questionId === q.id);
+        const rub = db.gradingRubrics.find((r) => r.questionId === q.id);
+        const critCount = rub
+          ? db.rubricCriteria.filter((c) => c.rubricId === rub.id).length
+          : 0;
+        return {
+          id: q.id,
+          examId: ex.id,
+          examTitle: ex.title,
+          subjectId: ex.subjectId,
+          subjectName: subj?.name ?? '-',
+          className: cls?.name ?? '-',
+          academicYearLabel: ay ? `${ay.yearLabel} (${ay.semester})` : '-',
+          number: q.number,
+          prompt: q.prompt,
+          weight: q.weight,
+          competencyIndicator: q.competencyIndicator,
+          difficulty: q.difficulty,
+          hasImage: Boolean(q.imageUrl),
+          keyPreview: ak ? ak.keyText.slice(0, 140) : '',
+          strictnessLevel: rub?.strictnessLevel ?? 'standar',
+          criteriaCount: critCount,
+        };
+      });
+
+    res.json({ items });
+  });
+
+  app.post(
+    '/api/exams/:id/questions/import-from-bank',
+    requireAuth,
+    requireRole('teacher', 'admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const user = req.currentUser!;
+      const targetExam = db.exams.find((e) => e.id === req.params.id);
+      if (!targetExam) {
+        res.status(404).json({ error: 'Ujian tujuan tidak ditemukan.' });
+        return;
+      }
+      if (user.roleName === 'teacher' && targetExam.teacherId !== user.id) {
+        res.status(403).json({ error: 'Akses ditolak.' });
+        return;
+      }
+
+      const ids = sanitizeIdList((req.body as { questionIds?: unknown }).questionIds).slice(0, 50);
+      if (ids.length === 0) {
+        res.status(400).json({ error: 'Pilih minimal satu soal dari Bank Soal.' });
+        return;
+      }
+
+      const allowedExamIds = new Set(
+        db.exams
+          .filter((e) => (user.roleName === 'admin' ? true : e.teacherId === user.id))
+          .map((e) => e.id)
+      );
+
+      let nextNum = db.questions.filter((q) => q.examId === targetExam.id).length;
+      let importedCount = 0;
+
+      for (const qid of ids) {
+        const sq = db.questions.find((q) => q.id === qid && allowedExamIds.has(q.examId));
+        if (!sq) continue;
+        nextNum += 1;
+        importedCount += 1;
+        const nqId = newId('q');
+        db.questions.push({
+          id: nqId,
+          examId: targetExam.id,
+          number: nextNum,
+          prompt: sq.prompt,
+          weight: sq.weight,
+          competencyIndicator: sq.competencyIndicator,
+          difficulty: sq.difficulty,
+          imageUrl: sq.imageUrl ?? null,
+          imageCaption: sq.imageCaption ?? '',
+        });
+
+        const sak = db.answerKeys.find((k) => k.questionId === sq.id);
+        if (sak) {
+          db.answerKeys.push({
+            id: newId('ak'),
+            questionId: nqId,
+            keyText: sak.keyText,
+            mandatoryConcepts: [...(sak.mandatoryConcepts ?? [])],
+            alternativeTolerance: sak.alternativeTolerance ?? '',
+            allowSynonyms: sak.allowSynonyms !== false,
+          });
+        }
+
+        const srub = db.gradingRubrics.find((r) => r.questionId === sq.id);
+        if (srub) {
+          const nrubId = newId('rub');
+          db.gradingRubrics.push({
+            id: nrubId,
+            questionId: nqId,
+            title: `Rubrik Soal ${nextNum}`,
+            maxScore: sq.weight,
+            strictnessLevel: srub.strictnessLevel,
+          });
+          const scrit = db.rubricCriteria.filter((c) => c.rubricId === srub.id);
+          for (const c of scrit) {
+            db.rubricCriteria.push({
+              id: newId('crit'),
+              rubricId: nrubId,
+              name: c.name,
+              description: c.description,
+              weightPercent: c.weightPercent,
+            });
+          }
+        }
+      }
+
+      if (importedCount === 0) {
+        res.status(404).json({ error: 'Tidak ada soal valid yang dapat diimpor.' });
+        return;
+      }
+
+      targetExam.questionCount = db.questions.filter((q) => q.examId === targetExam.id).length;
+      logActivity(
+        db,
+        user,
+        'IMPORT_FROM_QUESTION_BANK',
+        'exam',
+        targetExam.id,
+        `Menyalin ${importedCount} soal dari Bank Soal lintas ujian ke "${targetExam.title}"`
+      );
+      saveDb(db);
+      res.status(201).json({
+        ok: true,
+        importedCount,
+        totalQuestions: targetExam.questionCount,
+      });
+    }
+  );
 
   app.delete('/api/exams/:id', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
     const db = getDb();
@@ -2249,11 +2690,525 @@ async function startServer() {
     res.json({ ok: true, ...result });
   });
 
+  // =========================================================================
+  // 3B. LEARNING MATERIALS PER CHAPTER & AI QUESTION GENERATOR
+  // =========================================================================
+  const ALLOWED_SOURCE_TYPES = new Set<LearningMaterial['sourceFileType']>([
+    'text',
+    'txt',
+    'md',
+    'pdf',
+    'docx',
+  ]);
+
+  app.get('/api/materials', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const user = req.currentUser!;
+    const subjectFilter = typeof req.query.subjectId === 'string' ? req.query.subjectId.trim() : '';
+
+    let list = db.learningMaterials;
+    if (user.roleName === 'teacher') {
+      list = list.filter((m) => m.teacherId === user.id);
+    } else if (user.roleName === 'student') {
+      list = list.filter(
+        (m) => m.isPublishedToStudents && (!m.classId || m.classId === user.classId)
+      );
+    }
+    if (subjectFilter) {
+      list = list.filter((m) => m.subjectId === subjectFilter);
+    }
+
+    const enriched = [...list]
+      .sort((a, b) => {
+        if (a.subjectId !== b.subjectId) return a.subjectId.localeCompare(b.subjectId);
+        if (a.chapterNumber !== b.chapterNumber) return a.chapterNumber - b.chapterNumber;
+        return a.createdAt.localeCompare(b.createdAt);
+      })
+      .map((m) => {
+        const subject = db.subjects.find((s) => s.id === m.subjectId);
+        const cls = m.classId ? db.classes.find((c) => c.id === m.classId) : undefined;
+        const teacher = db.users.find((u) => u.id === m.teacherId);
+        return {
+          ...m,
+          subjectName: subject?.name ?? '-',
+          className: cls?.name ?? 'Semua Kelas',
+          teacherName: teacher?.name ?? '-',
+          charCount: m.contentText.length,
+        };
+      });
+
+    res.json({ materials: enriched });
+  });
+
+  app.post(
+    '/api/materials/extract',
+    requireAuth,
+    requireRole('teacher', 'admin'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const { fileName, base64Data } = req.body as {
+          fileName?: string;
+          base64Data?: string;
+        };
+        if (!fileName || typeof fileName !== 'string' || !base64Data || typeof base64Data !== 'string') {
+          res.status(400).json({ error: 'Nama berkas dan data berkas wajib dikirim.' });
+          return;
+        }
+        const extracted = await extractMaterialTextFromBase64({ fileName, base64Data });
+        res.json(extracted);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Berkas tidak dapat dibaca. Pastikan berkas tidak rusak atau terenkripsi.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.post('/api/materials', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const db = getDb();
+    const user = req.currentUser!;
+    const {
+      subjectId,
+      classId,
+      chapterNumber,
+      title,
+      description,
+      contentText,
+      sourceFileName,
+      sourceFileType,
+      isPublishedToStudents,
+    } = req.body as Partial<LearningMaterial>;
+
+    if (!subjectId || !db.subjects.some((s) => s.id === subjectId)) {
+      res.status(400).json({ error: 'Mata pelajaran wajib dipilih dan harus valid.' });
+      return;
+    }
+    const cleanClassId = classId ? String(classId).trim() : null;
+    if (cleanClassId && !db.classes.some((c) => c.id === cleanClassId)) {
+      res.status(400).json({ error: 'Kelas yang dipilih tidak valid.' });
+      return;
+    }
+    const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 140) : '';
+    if (cleanTitle.length < 3) {
+      res.status(400).json({ error: 'Judul bab wajib minimal 3 karakter.' });
+      return;
+    }
+    const cleanContent = typeof contentText === 'string' ? contentText.trim() : '';
+    if (cleanContent.length < 30) {
+      res.status(400).json({ error: 'Isi teks materi minimal 30 karakter.' });
+      return;
+    }
+    if (cleanContent.length > 60_000) {
+      res.status(400).json({ error: 'Isi teks materi maksimal 60.000 karakter per bab.' });
+      return;
+    }
+    const safeChapter = Math.max(1, Math.min(999, Math.round(Number(chapterNumber) || 1)));
+    const safeType: LearningMaterial['sourceFileType'] =
+      sourceFileType && ALLOWED_SOURCE_TYPES.has(sourceFileType) ? sourceFileType : 'text';
+    const safeFileName =
+      typeof sourceFileName === 'string' && sourceFileName.trim()
+        ? sourceFileName.trim().slice(0, 180)
+        : null;
+
+    const now = new Date().toISOString();
+    const material: LearningMaterial = {
+      id: newId('mat'),
+      subjectId,
+      classId: cleanClassId,
+      teacherId: user.id,
+      chapterNumber: safeChapter,
+      title: cleanTitle,
+      description: typeof description === 'string' ? description.trim().slice(0, 400) : '',
+      contentText: cleanContent,
+      sourceFileName: safeFileName,
+      sourceFileType: safeType,
+      isPublishedToStudents: Boolean(isPublishedToStudents),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    db.learningMaterials.push(material);
+    logActivity(
+      db,
+      user,
+      'CREATE_MATERIAL',
+      'material',
+      material.id,
+      `Menambahkan Bab ${material.chapterNumber}: ${material.title}`
+    );
+    saveDb(db);
+    res.status(201).json({ material });
+  });
+
+  app.put('/api/materials/:id', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const db = getDb();
+    const user = req.currentUser!;
+    const material = db.learningMaterials.find((m) => m.id === req.params.id);
+    if (!material) {
+      res.status(404).json({ error: 'Bab materi tidak ditemukan.' });
+      return;
+    }
+    if (user.roleName === 'teacher' && material.teacherId !== user.id) {
+      res.status(403).json({ error: 'Akses ditolak.' });
+      return;
+    }
+
+    const {
+      subjectId,
+      classId,
+      chapterNumber,
+      title,
+      description,
+      contentText,
+      sourceFileName,
+      sourceFileType,
+      isPublishedToStudents,
+    } = req.body as Partial<LearningMaterial>;
+
+    if (subjectId !== undefined) {
+      if (!db.subjects.some((s) => s.id === subjectId)) {
+        res.status(400).json({ error: 'Mata pelajaran tidak valid.' });
+        return;
+      }
+      material.subjectId = subjectId;
+    }
+    if (classId !== undefined) {
+      const cleanClassId = classId ? String(classId).trim() : null;
+      if (cleanClassId && !db.classes.some((c) => c.id === cleanClassId)) {
+        res.status(400).json({ error: 'Kelas tidak valid.' });
+        return;
+      }
+      material.classId = cleanClassId;
+    }
+    if (chapterNumber !== undefined) {
+      material.chapterNumber = Math.max(1, Math.min(999, Math.round(Number(chapterNumber) || 1)));
+    }
+    if (title !== undefined) {
+      const cleanTitle = String(title).trim().slice(0, 140);
+      if (cleanTitle.length < 3) {
+        res.status(400).json({ error: 'Judul bab wajib minimal 3 karakter.' });
+        return;
+      }
+      material.title = cleanTitle;
+    }
+    if (description !== undefined) {
+      material.description = String(description).trim().slice(0, 400);
+    }
+    if (contentText !== undefined) {
+      const cleanContent = String(contentText).trim();
+      if (cleanContent.length < 30 || cleanContent.length > 60_000) {
+        res.status(400).json({ error: 'Isi teks materi wajib 30–60.000 karakter.' });
+        return;
+      }
+      material.contentText = cleanContent;
+    }
+    if (sourceFileName !== undefined) {
+      material.sourceFileName =
+        typeof sourceFileName === 'string' && sourceFileName.trim()
+          ? sourceFileName.trim().slice(0, 180)
+          : null;
+    }
+    if (sourceFileType !== undefined && ALLOWED_SOURCE_TYPES.has(sourceFileType)) {
+      material.sourceFileType = sourceFileType;
+    }
+    if (typeof isPublishedToStudents === 'boolean') {
+      material.isPublishedToStudents = isPublishedToStudents;
+    }
+
+    material.updatedAt = new Date().toISOString();
+    logActivity(
+      db,
+      user,
+      'UPDATE_MATERIAL',
+      'material',
+      material.id,
+      `Memperbarui Bab ${material.chapterNumber}: ${material.title}`
+    );
+    saveDb(db);
+    res.json({ material });
+  });
+
+  app.delete('/api/materials/:id', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const db = getDb();
+    const user = req.currentUser!;
+    const material = db.learningMaterials.find((m) => m.id === req.params.id);
+    if (!material) {
+      res.status(404).json({ error: 'Bab materi tidak ditemukan.' });
+      return;
+    }
+    if (user.roleName === 'teacher' && material.teacherId !== user.id) {
+      res.status(403).json({ error: 'Akses ditolak.' });
+      return;
+    }
+
+    db.learningMaterials = db.learningMaterials.filter((m) => m.id !== material.id);
+    logActivity(
+      db,
+      user,
+      'DELETE_MATERIAL',
+      'material',
+      material.id,
+      `Menghapus Bab ${material.chapterNumber}: ${material.title}`
+    );
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.post(
+    '/api/exams/:id/questions/generate-from-materials',
+    requireAuth,
+    requireRole('teacher', 'admin'),
+    async (req: AuthedRequest, res) => {
+      const db = getDb();
+      const user = req.currentUser!;
+      const exam = db.exams.find((e) => e.id === req.params.id);
+      if (!exam) {
+        res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+        return;
+      }
+      if (user.roleName === 'teacher' && exam.teacherId !== user.id) {
+        res.status(403).json({ error: 'Akses ditolak.' });
+        return;
+      }
+
+      const {
+        materialIds,
+        count,
+        difficulty,
+        totalWeight,
+        strictnessLevel,
+        extraInstructions,
+      } = req.body as {
+        materialIds?: unknown;
+        count?: number;
+        difficulty?: DifficultyLevel | 'campuran';
+        totalWeight?: number;
+        strictnessLevel?: StrictnessLevel;
+        extraInstructions?: string;
+      };
+
+      const ids = sanitizeIdList(materialIds);
+      if (ids.length === 0) {
+        res.status(400).json({ error: 'Pilih minimal satu bab bahan belajar.' });
+        return;
+      }
+
+      const selectedMaterials = db.learningMaterials.filter(
+        (m) => ids.includes(m.id) && (user.roleName === 'admin' || m.teacherId === user.id)
+      );
+      if (selectedMaterials.length === 0) {
+        res.status(404).json({ error: 'Bahan belajar yang dipilih tidak ditemukan.' });
+        return;
+      }
+
+      const safeDifficulty: DifficultyLevel | 'campuran' =
+        difficulty === 'mudah' || difficulty === 'sedang' || difficulty === 'sulit'
+          ? difficulty
+          : 'campuran';
+      const safeStrictness: StrictnessLevel =
+        strictnessLevel === 'fleksibel' || strictnessLevel === 'ketat'
+          ? strictnessLevel
+          : 'standar';
+      const safeCount = Math.max(1, Math.min(10, Math.round(Number(count) || 5)));
+      const safeTotalWeight = Math.max(safeCount, Math.min(1000, Math.round(Number(totalWeight) || 100)));
+
+      try {
+        const drafts = await generateQuestionsFromMaterials({
+          examId: exam.id,
+          materials: selectedMaterials,
+          count: safeCount,
+          difficulty: safeDifficulty,
+          totalWeight: safeTotalWeight,
+          strictnessLevel: safeStrictness,
+          extraInstructions: typeof extraInstructions === 'string' ? extraInstructions : undefined,
+        });
+        res.json({ drafts });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal membuat draf soal dengan AI.';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/exams/:id/questions/batch',
+    requireAuth,
+    requireRole('teacher', 'admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const user = req.currentUser!;
+      const exam = db.exams.find((e) => e.id === req.params.id);
+      if (!exam) {
+        res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+        return;
+      }
+      if (user.roleName === 'teacher' && exam.teacherId !== user.id) {
+        res.status(403).json({ error: 'Akses ditolak.' });
+        return;
+      }
+
+      const { items } = req.body as {
+        items?: Array<{
+          prompt?: string;
+          competencyIndicator?: string;
+          difficulty?: DifficultyLevel;
+          weight?: number;
+          keyText?: string;
+          mandatoryConcepts?: string[];
+          alternativeTolerance?: string;
+          allowSynonyms?: boolean;
+          strictnessLevel?: StrictnessLevel;
+          criteria?: Array<{ name?: string; description?: string; weightPercent?: number }>;
+        }>;
+      };
+
+      if (!Array.isArray(items) || items.length === 0) {
+        res.status(400).json({ error: 'Tidak ada draf soal untuk disimpan.' });
+        return;
+      }
+      if (items.length > 50) {
+        res.status(400).json({ error: 'Maksimal 50 soal per penyimpanan batch.' });
+        return;
+      }
+
+      // Validate all items first so batch save is atomic
+      const validated: Array<{
+        prompt: string;
+        competencyIndicator: string;
+        difficulty: DifficultyLevel;
+        weight: number;
+        keyText: string;
+        mandatoryConcepts: string[];
+        alternativeTolerance: string;
+        allowSynonyms: boolean;
+        strictnessLevel: StrictnessLevel;
+        criteria: Array<{ name: string; description: string; weightPercent: number }>;
+      }> = [];
+
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const prompt = String(it?.prompt || '').trim();
+        const keyText = String(it?.keyText || '').trim();
+        const weight = Number(it?.weight);
+        if (!prompt || !keyText || !Number.isFinite(weight) || weight <= 0) {
+          res.status(400).json({
+            error: `Draf #${i + 1}: pertanyaan, kunci jawaban, dan bobot nilai (>0) wajib diisi.`,
+          });
+          return;
+        }
+        const rawCrit =
+          Array.isArray(it?.criteria) && it.criteria.length > 0
+            ? it.criteria.map((c) => ({
+                name: String(c?.name || '').trim(),
+                description: String(c?.description || '').trim(),
+                weightPercent: Number(c?.weightPercent) || 0,
+              }))
+            : [
+                { name: 'Ketepatan Konsep', description: 'Kebenaran konsep inti.', weightPercent: 40 },
+                { name: 'Kelengkapan Jawaban', description: 'Cakupan poin wajib.', weightPercent: 30 },
+                { name: 'Penjelasan & Pemahaman', description: 'Kejelasan uraian bahasa sendiri.', weightPercent: 20 },
+                { name: 'Contoh atau Penerapan', description: 'Contoh relevan.', weightPercent: 10 },
+              ];
+        const totalPct = rawCrit.reduce((s, c) => s + c.weightPercent, 0);
+        if (Math.round(totalPct) !== 100) {
+          res.status(400).json({
+            error: `Draf #${i + 1}: total bobot kriteria rubrik harus 100% (saat ini ${totalPct}%).`,
+          });
+          return;
+        }
+        const difficulty: DifficultyLevel =
+          it?.difficulty === 'mudah' || it?.difficulty === 'sulit' ? it.difficulty : 'sedang';
+        const strictness: StrictnessLevel =
+          it?.strictnessLevel === 'fleksibel' || it?.strictnessLevel === 'ketat'
+            ? it.strictnessLevel
+            : 'standar';
+
+        validated.push({
+          prompt,
+          competencyIndicator: String(it?.competencyIndicator || '-').trim().slice(0, 200),
+          difficulty,
+          weight: Math.round(weight),
+          keyText,
+          mandatoryConcepts: Array.isArray(it?.mandatoryConcepts)
+            ? it.mandatoryConcepts.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 12)
+            : [],
+          alternativeTolerance: String(it?.alternativeTolerance || '').trim().slice(0, 500),
+          allowSynonyms: it?.allowSynonyms !== false,
+          strictnessLevel: strictness,
+          criteria: rawCrit,
+        });
+      }
+
+      let nextNumber = db.questions.filter((q) => q.examId === exam.id).length;
+      const createdIds: string[] = [];
+
+      for (const item of validated) {
+        nextNumber += 1;
+        const qId = newId('q');
+        db.questions.push({
+          id: qId,
+          examId: exam.id,
+          number: nextNumber,
+          prompt: item.prompt,
+          weight: item.weight,
+          competencyIndicator: item.competencyIndicator,
+          difficulty: item.difficulty,
+          imageUrl: null,
+          imageCaption: '',
+        });
+        db.answerKeys.push({
+          id: newId('ak'),
+          questionId: qId,
+          keyText: item.keyText,
+          mandatoryConcepts: item.mandatoryConcepts,
+          alternativeTolerance: item.alternativeTolerance,
+          allowSynonyms: item.allowSynonyms,
+        });
+        const rubId = newId('rub');
+        db.gradingRubrics.push({
+          id: rubId,
+          questionId: qId,
+          title: `Rubrik Soal ${nextNumber}`,
+          maxScore: item.weight,
+          strictnessLevel: item.strictnessLevel,
+        });
+        for (const c of item.criteria) {
+          db.rubricCriteria.push({
+            id: newId('crit'),
+            rubricId: rubId,
+            name: c.name || 'Kriteria',
+            description: c.description || '-',
+            weightPercent: c.weightPercent,
+          });
+        }
+        createdIds.push(qId);
+      }
+
+      exam.questionCount = db.questions.filter((q) => q.examId === exam.id).length;
+      logActivity(
+        db,
+        user,
+        'BATCH_SAVE_AI_QUESTIONS',
+        'exam',
+        exam.id,
+        `Menyimpan ${createdIds.length} soal dari generator AI ke ${exam.title}`
+      );
+      saveDb(db);
+      res.status(201).json({ ok: true, savedCount: createdIds.length, totalQuestions: exam.questionCount });
+    }
+  );
+
   app.get('/api/exams/:id/monitor', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
     const db = getDb();
     const exam = db.exams.find((e) => e.id === req.params.id);
     if (!exam) {
       res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+      return;
+    }
+    if (req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Akses ditolak untuk ujian guru lain.' });
       return;
     }
     const totalQuestions = db.questions.filter((q) => q.examId === exam.id).length;
@@ -2292,6 +3247,7 @@ async function startServer() {
   // =========================================================================
   app.post('/api/student/exams/:id/start', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
     const db = getDb();
+    syncExamSchedules(db);
     const student = req.currentUser!;
     const exam = db.exams.find((e) => e.id === req.params.id);
     if (!exam) {
@@ -2301,6 +3257,19 @@ async function startServer() {
     if (student.classId && exam.classId !== student.classId) {
       res.status(403).json({ error: 'Ujian ini tidak ditujukan untuk kelas Anda.' });
       return;
+    }
+    if (exam.autoSchedule) {
+      const startMs = Date.parse(exam.startAt);
+      const endMs = Date.parse(exam.endAt);
+      const nowMs = Date.now();
+      if (Number.isFinite(startMs) && nowMs < startMs) {
+        res.status(400).json({ error: 'Ujian belum memasuki waktu buka sesuai jadwal.' });
+        return;
+      }
+      if (Number.isFinite(endMs) && nowMs >= endMs) {
+        res.status(400).json({ error: 'Waktu pelaksanaan ujian telah berakhir sesuai jadwal.' });
+        return;
+      }
     }
     if (exam.status !== 'ongoing' && exam.status !== 'published') {
       res.status(400).json({ error: 'Ujian tidak sedang dibuka untuk dikerjakan.' });
@@ -2313,6 +3282,15 @@ async function startServer() {
       return;
     }
 
+    const baseQuestions = db.questions
+      .filter((q) => q.examId === exam.id)
+      .sort((a, b) => a.number - b.number);
+
+    if (baseQuestions.length === 0) {
+      res.status(400).json({ error: 'Ujian ini belum memiliki soal. Hubungi guru pengampu.' });
+      return;
+    }
+
     if (!attempt) {
       if (exam.useToken) {
         const { tokenCode } = req.body as { tokenCode?: string };
@@ -2322,6 +3300,10 @@ async function startServer() {
         }
       }
       const nowIso = new Date().toISOString();
+      const questionOrder = exam.shuffleQuestions
+        ? shuffleIds(baseQuestions.map((q) => q.id))
+        : baseQuestions.map((q) => q.id);
+
       attempt = {
         id: newId('att'),
         examId: exam.id,
@@ -2331,30 +3313,47 @@ async function startServer() {
         status: 'in_progress',
         autoSubmitted: false,
         lastSavedAt: nowIso,
+        questionOrder,
       };
       db.examAttempts.push(attempt);
       logActivity(db, student, 'START_EXAM', 'exam', exam.id, `Memulai pengerjaan ujian ${exam.title}`);
       saveDb(db);
     }
 
-    const questions = db.questions
-      .filter((q) => q.examId === exam.id)
-      .sort((a, b) => a.number - b.number)
-      .map((q) => ({
-        id: q.id,
-        examId: q.examId,
-        number: q.number,
-        prompt: q.prompt,
-        weight: q.weight,
-        competencyIndicator: q.competencyIndicator,
-        difficulty: q.difficulty,
-        imageUrl: q.imageUrl ?? null,
-        imageCaption: q.imageCaption ?? '',
-      }));
+    // Apply persisted deterministic question order if available
+    const orderList = Array.isArray(attempt.questionOrder) && attempt.questionOrder.length > 0
+      ? attempt.questionOrder
+      : [];
+    const orderRank = new Map(orderList.map((id, idx) => [id, idx]));
+    const orderedQuestions = [...baseQuestions].sort((a, b) => {
+      const ra = orderRank.has(a.id) ? orderRank.get(a.id)! : Number.MAX_SAFE_INTEGER;
+      const rb = orderRank.has(b.id) ? orderRank.get(b.id)! : Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return a.number - b.number;
+    });
+
+    const questions = orderedQuestions.map((q, idx) => ({
+      id: q.id,
+      examId: q.examId,
+      number: idx + 1,
+      prompt: q.prompt,
+      weight: q.weight,
+      competencyIndicator: q.competencyIndicator,
+      difficulty: q.difficulty,
+      imageUrl: q.imageUrl ?? null,
+      imageCaption: q.imageCaption ?? '',
+    }));
 
     const answers = db.studentAnswers.filter((a) => a.attemptId === attempt!.id);
     const elapsedSec = Math.floor((Date.now() - new Date(attempt.startedAt).getTime()) / 1000);
-    const remainingSeconds = Math.max(0, exam.durationMinutes * 60 - elapsedSec);
+    let remainingSeconds = Math.max(0, exam.durationMinutes * 60 - elapsedSec);
+    if (exam.autoSchedule) {
+      const endMs = Date.parse(exam.endAt);
+      if (Number.isFinite(endMs)) {
+        const untilEndSec = Math.max(0, Math.floor((endMs - Date.now()) / 1000));
+        remainingSeconds = Math.min(remainingSeconds, untilEndSec);
+      }
+    }
 
     res.json({
       exam: {
@@ -2373,6 +3372,7 @@ async function startServer() {
 
   app.put('/api/student/attempts/:attemptId/autosave', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
     const db = getDb();
+    syncExamSchedules(db);
     const attempt = db.examAttempts.find((a) => a.id === req.params.attemptId);
     if (!attempt || attempt.studentId !== req.currentUser!.id) {
       res.status(404).json({ error: 'Sesi pengerjaan tidak ditemukan.' });
@@ -2426,6 +3426,7 @@ async function startServer() {
 
   app.post('/api/student/attempts/:attemptId/submit', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
     const db = getDb();
+    syncExamSchedules(db);
     const attempt = db.examAttempts.find((a) => a.id === req.params.attemptId);
     if (!attempt || attempt.studentId !== req.currentUser!.id) {
       res.status(404).json({ error: 'Sesi ujian tidak ditemukan.' });
@@ -2552,6 +3553,7 @@ async function startServer() {
 
   app.get('/api/student/results', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
     const db = getDb();
+    syncExamSchedules(db);
     const student = req.currentUser!;
     const attempts = db.examAttempts.filter((a) => a.studentId === student.id);
 
@@ -2586,6 +3588,7 @@ async function startServer() {
         examId: att.examId,
         examTitle: exam?.title ?? '-',
         examType: exam?.examType ?? 'Sumatif',
+        subjectId: exam?.subjectId ?? '',
         subjectName: subject?.name ?? '-',
         kkm: exam?.kkm ?? 75,
         submittedAt: att.submittedAt,
@@ -2609,6 +3612,10 @@ async function startServer() {
       res.status(404).json({ error: 'Ujian tidak ditemukan.' });
       return;
     }
+    if (req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Akses ditolak.' });
+      return;
+    }
     const { forceRegrade } = (req.body ?? {}) as { forceRegrade?: boolean };
     const status = enqueueExamAiEvaluation(exam.id, Boolean(forceRegrade));
     logActivity(
@@ -2623,12 +3630,38 @@ async function startServer() {
     res.json({ job: status });
   });
 
-  app.get('/api/exams/:id/evaluate-status', requireAuth, requireRole('teacher', 'admin'), (req, res) => {
+  app.get('/api/exams/:id/evaluate-status', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const db = getDb();
+    const exam = db.exams.find((e) => e.id === req.params.id);
+    if (!exam) {
+      res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+      return;
+    }
+    if (req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Akses ditolak.' });
+      return;
+    }
     res.json({ job: getJobStatus(req.params.id) });
   });
 
   app.post('/api/answers/:answerId/evaluate-ai', requireAuth, requireRole('teacher', 'admin'), async (req: AuthedRequest, res) => {
     try {
+      const db = getDb();
+      const ans = db.studentAnswers.find((a) => a.id === req.params.answerId);
+      if (!ans) {
+        res.status(404).json({ error: 'Jawaban tidak ditemukan.' });
+        return;
+      }
+      const attempt = db.examAttempts.find((at) => at.id === ans.attemptId);
+      const exam = attempt ? db.exams.find((e) => e.id === attempt.examId) : undefined;
+      if (!exam) {
+        res.status(404).json({ error: 'Ujian untuk jawaban ini tidak ditemukan.' });
+        return;
+      }
+      if (req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+        res.status(403).json({ error: 'Akses ditolak untuk ujian guru lain.' });
+        return;
+      }
       const { forceRegrade } = (req.body ?? {}) as { forceRegrade?: boolean };
       const evaluation = await evaluateSingleAnswer(req.params.answerId, {
         forceRegrade: forceRegrade !== false,
@@ -2640,11 +3673,15 @@ async function startServer() {
     }
   });
 
-  app.get('/api/exams/:id/reviews', requireAuth, requireRole('teacher', 'admin'), (req, res) => {
+  app.get('/api/exams/:id/reviews', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
     const db = getDb();
     const exam = db.exams.find((e) => e.id === req.params.id);
     if (!exam) {
       res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+      return;
+    }
+    if (req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Akses ditolak untuk ujian guru lain.' });
       return;
     }
 
@@ -2701,6 +3738,11 @@ async function startServer() {
     const question = db.questions.find((q) => q.id === ans.questionId);
     if (!attempt || !question) {
       res.status(404).json({ error: 'Referensi soal/percobaan tidak ditemukan.' });
+      return;
+    }
+    const exam = db.exams.find((e) => e.id === attempt.examId);
+    if (exam && req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Akses ditolak untuk ujian guru lain.' });
       return;
     }
 
@@ -2767,6 +3809,10 @@ async function startServer() {
       res.status(404).json({ error: 'Ujian tidak ditemukan.' });
       return;
     }
+    if (req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Akses ditolak untuk ujian guru lain.' });
+      return;
+    }
 
     const nowIso = new Date().toISOString();
     exam.status = 'results_published';
@@ -2791,11 +3837,15 @@ async function startServer() {
     res.json({ ok: true, exam });
   });
 
-  app.get('/api/exams/:id/report', requireAuth, requireRole('teacher', 'admin'), (req, res) => {
+  app.get('/api/exams/:id/report', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
     const db = getDb();
     const exam = db.exams.find((e) => e.id === req.params.id);
     if (!exam) {
       res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+      return;
+    }
+    if (req.currentUser!.roleName === 'teacher' && exam.teacherId !== req.currentUser!.id) {
+      res.status(403).json({ error: 'Akses ditolak untuk ujian guru lain.' });
       return;
     }
     const subject = db.subjects.find((s) => s.id === exam.subjectId);
@@ -2988,7 +4038,7 @@ async function startServer() {
         return;
       }
       if (err?.type === 'entity.too.large' || err?.status === 413) {
-        res.status(413).json({ error: 'Ukuran data terlalu besar (maks. 6 MB).' });
+        res.status(413).json({ error: 'Ukuran data terlalu besar (maks. 8 MB).' });
         return;
       }
       if (err?.type === 'entity.parse.failed' || err?.status === 400) {
@@ -3004,6 +4054,16 @@ async function startServer() {
     }
   );
 
+  // Background exam auto-open / auto-close schedule checker (every 20s)
+  const scheduleTimer = setInterval(() => {
+    try {
+      syncExamSchedules();
+    } catch (err) {
+      console.error('Schedule sync error:', err instanceof Error ? err.message : err);
+    }
+  }, 20_000);
+  scheduleTimer.unref();
+
   const onListening = () => {
     const label = typeof PORT === 'number' ? `http://localhost:${PORT}` : `socket ${PORT}`;
     console.log(`Server EvaluaAI berjalan di ${label} (${isProduction ? 'production' : 'development'})`);
@@ -3016,6 +4076,7 @@ async function startServer() {
 
   const shutdown = (signal: string) => {
     console.log(`Menerima ${signal}, menutup server dengan aman...`);
+    clearInterval(scheduleTimer);
     httpServer.close(() => {
       closeDb();
       process.exit(0);

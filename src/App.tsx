@@ -49,6 +49,7 @@ const ADMIN_NAV: NavItem[] = [
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'overview', label: 'Beranda', shortLabel: 'Beranda', icon: LayoutDashboard },
+  { id: 'materials', label: 'Bahan Belajar', shortLabel: 'Materi', icon: BookOpen },
   { id: 'builder', label: 'Bank Soal', shortLabel: 'Soal', icon: FileText },
   { id: 'verify', label: 'Koreksi AI', shortLabel: 'Koreksi', icon: ClipboardCheck },
   { id: 'reports', label: 'Laporan', shortLabel: 'Laporan', icon: BarChart3 },
@@ -56,6 +57,7 @@ const TEACHER_NAV: NavItem[] = [
 
 const STUDENT_NAV: NavItem[] = [
   { id: 'overview', label: 'Beranda', shortLabel: 'Beranda', icon: LayoutDashboard },
+  { id: 'materials', label: 'Materi', shortLabel: 'Materi', icon: BookOpen },
   { id: 'exams', label: 'Ujian', shortLabel: 'Ujian', icon: FileText },
   { id: 'results', label: 'Nilai', shortLabel: 'Nilai', icon: BarChart3 },
 ];
@@ -65,6 +67,8 @@ export default function App() {
   const [user, setUser] = useState<PublicUser | null>(null);
   const [showLogin, setShowLogin] = useState(false);
   const [activeTab, setActiveTab] = useState('overview');
+  const [materialSubjectFilter, setMaterialSubjectFilter] = useState('');
+  const [pendingGeneratorMaterialId, setPendingGeneratorMaterialId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmDialogState | null>(null);
   const [examLockActive, setExamLockActive] = useState(false);
@@ -334,6 +338,14 @@ export default function App() {
               darkMode={darkMode}
               onNotify={notify}
               onAskConfirm={setConfirmState}
+              onNavigateTab={(tab, options) => {
+                setActiveTab(tab);
+                if (options?.generatorMaterialId) {
+                  setPendingGeneratorMaterialId(options.generatorMaterialId);
+                }
+              }}
+              pendingGeneratorMaterialId={pendingGeneratorMaterialId}
+              onClearPendingGenerator={() => setPendingGeneratorMaterialId(null)}
             />
           )}
           {user.roleName === 'student' && (
@@ -344,6 +356,11 @@ export default function App() {
               onNotify={notify}
               onAskConfirm={setConfirmState}
               onExamLockChange={setExamLockActive}
+              initialMaterialSubjectId={materialSubjectFilter}
+              onOpenMaterials={(subjectId) => {
+                setMaterialSubjectFilter(subjectId || '');
+                setActiveTab('materials');
+              }}
             />
           )}
         </main>

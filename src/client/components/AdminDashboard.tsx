@@ -190,7 +190,7 @@ export function AdminDashboard({
   const [importingUsers, setImportingUsers] = useState(false);
 
   // Admin Exam management state
-  const [examSubView, setExamSubView] = useState<'list' | 'builder' | 'verify' | 'reports'>('list');
+  const [examSubView, setExamSubView] = useState<'list' | 'materials' | 'builder' | 'verify' | 'reports'>('list');
   const [managedExamId, setManagedExamId] = useState('');
   const [examSearch, setExamSearch] = useState('');
   const [examStatusFilter, setExamStatusFilter] = useState<'all' | ExamStatus>('all');
@@ -1855,6 +1855,7 @@ export function AdminDashboard({
                   </button>
                   {(
                     [
+                      { id: 'materials', label: 'Bahan Belajar', icon: BookOpen },
                       { id: 'builder', label: 'Bank Soal', icon: FileText },
                       { id: 'verify', label: 'Koreksi AI', icon: ClipboardCheck },
                       { id: 'reports', label: 'Laporan', icon: BarChart3 },

@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Award,
   BarChart3,
+  BookOpen,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -26,6 +27,8 @@ import {
 import { apiRequest } from '../api.ts';
 import { ChartCanvas } from './ChartCanvas.tsx';
 import { SymbolKeyboard, insertTextAtCursor } from './SymbolKeyboard.tsx';
+import { StudentMaterialsView } from './StudentMaterialsView.tsx';
+import type { EnrichedMaterial } from './MaterialsManager.tsx';
 import type { ConfirmDialogState } from './ToastAndModal.tsx';
 import type { ExamAttempt, IntegrityViolationType, PublicUser, Question } from '../../shared/types.ts';
 
@@ -41,6 +44,10 @@ interface StudentExamListItem {
   useToken: boolean;
   kkm: number;
   status: string;
+  startAt?: string;
+  endAt?: string;
+  shuffleQuestions?: boolean;
+  autoSchedule?: boolean;
   myAttempt: ExamAttempt | null;
   myResult: {
     percentageScore: number;
@@ -66,6 +73,7 @@ interface StudentResultRow {
   examId: string;
   examTitle: string;
   examType: string;
+  subjectId: string;
   subjectName: string;
   kkm: number;
   submittedAt: string | null;
@@ -110,6 +118,8 @@ export function StudentPortal({
   onNotify,
   onAskConfirm,
   onExamLockChange,
+  initialMaterialSubjectId,
+  onOpenMaterials,
 }: {
   user: PublicUser;
   activeTab: string;
@@ -117,9 +127,12 @@ export function StudentPortal({
   onNotify: (type: 'success' | 'error' | 'info', title: string, message?: string) => void;
   onAskConfirm: (cfg: ConfirmDialogState) => void;
   onExamLockChange?: (locked: boolean) => void;
+  initialMaterialSubjectId?: string;
+  onOpenMaterials?: (subjectId: string) => void;
 }) {
   const [exams, setExams] = useState<StudentExamListItem[]>([]);
   const [results, setResults] = useState<StudentResultRow[]>([]);
+  const [materials, setMaterials] = useState<EnrichedMaterial[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [preStartExam, setPreStartExam] = useState<StudentExamListItem | null>(null);
@@ -174,12 +187,14 @@ export function StudentPortal({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [exRes, resRes] = await Promise.all([
+      const [exRes, resRes, matRes] = await Promise.all([
         apiRequest<{ exams: StudentExamListItem[] }>('/api/exams'),
         apiRequest<{ results: StudentResultRow[] }>('/api/student/results'),
+        apiRequest<{ materials: EnrichedMaterial[] }>('/api/materials'),
       ]);
       setExams(exRes.exams);
       setResults(resRes.results);
+      setMaterials(matRes.materials);
     } catch (err) {
       onNotify('error', 'Gagal memuat data', err instanceof Error ? err.message : undefined);
     } finally {
@@ -190,6 +205,21 @@ export function StudentPortal({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  const hasFutureScheduledExam = exams.some((ex) => {
+    if (!ex.autoSchedule || !ex.startAt) return false;
+    const ms = Date.parse(ex.startAt);
+    return Number.isFinite(ms) && ms > clockNow;
+  });
+
+  useEffect(() => {
+    if (!hasFutureScheduledExam) return;
+    const timer = window.setInterval(() => {
+      setClockNow(Date.now());
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [hasFutureScheduledExam]);
 
   const draftStorageKey = (attemptId: string) => `evaluaai_draft_${attemptId}`;
 
@@ -1052,52 +1082,82 @@ export function StudentPortal({
               </div>
             ) : (
               <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
-                {availableExams.map((ex) => (
-                  <div
-                    key={ex.id}
-                    className="rounded-2xl ios-glass-subtle p-4 sm:p-5 flex flex-col justify-between gap-4"
-                  >
-                    <div className="space-y-2">
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {ex.examType} · {ex.subjectName}
-                      </p>
-                      <h4 className="text-base font-bold text-slate-900 dark:text-white">{ex.title}</h4>
-                      <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                        <span className="inline-flex items-center gap-1">
-                          <FileText className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-                          {ex.questionCount}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-                          {ex.durationMinutes}m
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <Target className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                          KKM {ex.kkm}
-                        </span>
-                        {ex.useToken && (
-                          <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-sans font-semibold">
-                            <KeyRound className="w-3.5 h-3.5" />
-                            Token
+                {availableExams.map((ex) => {
+                  const startMs = ex.startAt ? Date.parse(ex.startAt) : NaN;
+                  const endMs = ex.endAt ? Date.parse(ex.endAt) : NaN;
+                  const isScheduledFuture = Boolean(
+                    ex.autoSchedule && Number.isFinite(startMs) && clockNow < startMs
+                  );
+                  const formatShortDt = (ms: number) =>
+                    new Date(ms).toLocaleString('id-ID', {
+                      day: 'numeric',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    });
+
+                  return (
+                    <div
+                      key={ex.id}
+                      className="rounded-2xl ios-glass-subtle p-4 sm:p-5 flex flex-col justify-between gap-4"
+                    >
+                      <div className="space-y-2">
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {ex.examType} · {ex.subjectName}
+                        </p>
+                        <h4 className="text-base font-bold text-slate-900 dark:text-white">{ex.title}</h4>
+                        <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          <span className="inline-flex items-center gap-1">
+                            <FileText className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                            {ex.questionCount}
                           </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                            {ex.durationMinutes}m
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Target className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                            KKM {ex.kkm}
+                          </span>
+                          {ex.useToken && (
+                            <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-sans font-semibold">
+                              <KeyRound className="w-3.5 h-3.5" />
+                              Token
+                            </span>
+                          )}
+                        </div>
+                        {ex.autoSchedule && Number.isFinite(startMs) && Number.isFinite(endMs) && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Jadwal: {formatShortDt(startMs)} – {formatShortDt(endMs)}
+                          </p>
                         )}
                       </div>
-                    </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPreStartExam(ex);
-                        setTokenInput('');
-                        setAgreedToRules(false);
-                      }}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-2xl bg-sky-600 hover:bg-sky-700 dark:bg-sky-500 text-white ios-press"
-                    >
-                      <Play className="w-4 h-4" />
-                      <span>{ex.myAttempt?.status === 'in_progress' ? 'Lanjutkan' : 'Mulai'}</span>
-                    </button>
-                  </div>
-                ))}
+                      <button
+                        type="button"
+                        disabled={isScheduledFuture}
+                        onClick={() => {
+                          setPreStartExam(ex);
+                          setTokenInput('');
+                          setAgreedToRules(false);
+                        }}
+                        className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-2xl bg-sky-600 hover:bg-sky-700 disabled:opacity-55 disabled:cursor-not-allowed dark:bg-sky-500 text-white ios-press"
+                      >
+                        {isScheduledFuture ? (
+                          <>
+                            <Clock className="w-4 h-4" />
+                            <span>Dibuka {formatShortDt(startMs)}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-4 h-4" />
+                            <span>{ex.myAttempt?.status === 'in_progress' ? 'Lanjutkan' : 'Mulai'}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -1109,6 +1169,13 @@ export function StudentPortal({
             </div>
           </div>
         </>
+      )}
+
+      {activeTab === 'materials' && (
+        <StudentMaterialsView
+          materials={materials}
+          initialSubjectId={initialMaterialSubjectId}
+        />
       )}
 
       {(activeTab === 'overview' || activeTab === 'results') && (
@@ -1161,10 +1228,23 @@ export function StudentPortal({
                               <span>Tuntas</span>
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
-                              <AlertCircle className="w-3.5 h-3.5" />
-                              <span>Remedial</span>
-                            </span>
+                            <div className="space-y-1">
+                              <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                                <AlertCircle className="w-3.5 h-3.5" />
+                                <span>Remedial</span>
+                              </span>
+                              {onOpenMaterials &&
+                                r.subjectId &&
+                                materials.some((m) => m.subjectId === r.subjectId) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenMaterials(r.subjectId)}
+                                    className="block text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                                  >
+                                    Pelajari Materi →
+                                  </button>
+                                )}
+                            </div>
                           )}
                         </td>
                         <td className="px-5 py-3 text-right">
@@ -1417,6 +1497,40 @@ export function StudentPortal({
                 </div>
               ))}
             </div>
+
+            {onOpenMaterials &&
+              selectedResult.subjectId &&
+              materials.some((m) => m.subjectId === selectedResult.subjectId) && (
+                <div className="mt-5 pt-4 border-t border-slate-200/60 dark:border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-200">
+                    <span className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+                      <BookOpen className="w-4 h-4" />
+                    </span>
+                    <div>
+                      <p className="font-bold text-slate-900 dark:text-white">
+                        {selectedResult.result?.passedKkm
+                          ? 'Ingin memperdalam materi?'
+                          : 'Rekomendasi Materi Remedial'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {materials.filter((m) => m.subjectId === selectedResult.subjectId).length} bab tersedia untuk {selectedResult.subjectName}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetSubject = selectedResult.subjectId;
+                      setSelectedResult(null);
+                      onOpenMaterials(targetSubject);
+                    }}
+                    className="min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-2xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold ios-press shrink-0"
+                  >
+                    <BookOpen className="w-4 h-4" />
+                    <span>Buka Materi {selectedResult.subjectName}</span>
+                  </button>
+                </div>
+              )}
           </div>
         </div>
       )}

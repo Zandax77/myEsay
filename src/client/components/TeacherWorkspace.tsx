@@ -8,6 +8,8 @@ import {
   Bot,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
+  Copy,
   Download,
   Edit3,
   Eye,
@@ -15,6 +17,7 @@ import {
   FileText,
   HelpCircle,
   Image as ImageIcon,
+  Library,
   Plus,
   Printer,
   RefreshCw,
@@ -22,7 +25,9 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Shuffle,
   Sigma,
+  Sparkles,
   TrendingDown,
   TrendingUp,
   Trash2,
@@ -33,6 +38,10 @@ import {
 import { apiRequest } from '../api.ts';
 import { ChartCanvas } from './ChartCanvas.tsx';
 import { SymbolKeyboard, insertTextAtCursor } from './SymbolKeyboard.tsx';
+import { MaterialsManager, type EnrichedMaterial } from './MaterialsManager.tsx';
+import { AiQuestionGeneratorModal } from './AiQuestionGeneratorModal.tsx';
+import { QuestionBankModal } from './QuestionBankModal.tsx';
+import { CloneExamModal } from './CloneExamModal.tsx';
 import type { ConfirmDialogState } from './ToastAndModal.tsx';
 import type {
   AcademicYear,
@@ -73,6 +82,8 @@ interface TeacherExamItem {
   status: ExamStatus;
   startAt: string;
   endAt: string;
+  shuffleQuestions?: boolean;
+  autoSchedule?: boolean;
   participantCount: number;
   submittedCount: number;
   ungradedCount: number;
@@ -164,6 +175,9 @@ export function TeacherWorkspace({
   onAskConfirm,
   initialExamId,
   onExamsChanged,
+  onNavigateTab,
+  pendingGeneratorMaterialId,
+  onClearPendingGenerator,
 }: {
   activeTab: string;
   darkMode: boolean;
@@ -171,6 +185,9 @@ export function TeacherWorkspace({
   onAskConfirm: (cfg: ConfirmDialogState) => void;
   initialExamId?: string;
   onExamsChanged?: () => void;
+  onNavigateTab?: (tab: string, options?: { generatorMaterialId?: string }) => void;
+  pendingGeneratorMaterialId?: string | null;
+  onClearPendingGenerator?: () => void;
 }) {
   const [exams, setExams] = useState<TeacherExamItem[]>([]);
   const [masters, setMasters] = useState<MastersData | null>(null);
@@ -182,6 +199,8 @@ export function TeacherWorkspace({
 
   const [showExamModal, setShowExamModal] = useState(false);
   const [editingExamId, setEditingExamId] = useState<string | null>(null);
+  const [cloneSourceExam, setCloneSourceExam] = useState<TeacherExamItem | null>(null);
+  const [showQuestionBankModal, setShowQuestionBankModal] = useState(false);
   const [examForm, setExamForm] = useState({
     title: '',
     examType: 'Sumatif' as ExamType,
@@ -194,6 +213,10 @@ export function TeacherWorkspace({
     useToken: true,
     kkm: 75,
     status: 'ongoing' as ExamStatus,
+    shuffleQuestions: false,
+    autoSchedule: false,
+    startLocal: '',
+    endLocal: '',
   });
 
   const [questions, setQuestions] = useState<QuestionDetail[]>([]);
@@ -272,16 +295,34 @@ export function TeacherWorkspace({
   const [importing, setImporting] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [guideSection, setGuideSection] = useState<'workflow' | 'questions' | 'grading' | 'proctoring'>('workflow');
+  const [materials, setMaterials] = useState<EnrichedMaterial[]>([]);
+  const [materialsLoading, setMaterialsLoading] = useState(false);
+  const [showAiGeneratorModal, setShowAiGeneratorModal] = useState(false);
+  const [generatorMaterialId, setGeneratorMaterialId] = useState<string | null>(null);
+
+  const loadMaterials = useCallback(async () => {
+    setMaterialsLoading(true);
+    try {
+      const matRes = await apiRequest<{ materials: EnrichedMaterial[] }>('/api/materials');
+      setMaterials(matRes.materials);
+    } catch (err) {
+      onNotify('error', 'Gagal memuat bahan belajar', err instanceof Error ? err.message : undefined);
+    } finally {
+      setMaterialsLoading(false);
+    }
+  }, [onNotify]);
 
   const loadExamsAndMasters = useCallback(async () => {
     setLoading(true);
     try {
-      const [exRes, msRes] = await Promise.all([
+      const [exRes, msRes, matRes] = await Promise.all([
         apiRequest<{ exams: TeacherExamItem[] }>('/api/exams'),
         apiRequest<MastersData>('/api/masters'),
+        apiRequest<{ materials: EnrichedMaterial[] }>('/api/materials'),
       ]);
       setExams(exRes.exams);
       setMasters(msRes);
+      setMaterials(matRes.materials);
       const validExamIds = new Set(exRes.exams.map((item) => item.id));
       setSelectedExamIds((prev) => prev.filter((id) => validExamIds.has(id)));
 
@@ -313,6 +354,14 @@ export function TeacherWorkspace({
   useEffect(() => {
     void loadExamsAndMasters();
   }, [loadExamsAndMasters]);
+
+  useEffect(() => {
+    if (activeTab === 'builder' && pendingGeneratorMaterialId && selectedExamId) {
+      setGeneratorMaterialId(pendingGeneratorMaterialId);
+      setShowAiGeneratorModal(true);
+      onClearPendingGenerator?.();
+    }
+  }, [activeTab, pendingGeneratorMaterialId, selectedExamId, onClearPendingGenerator]);
 
   const loadExamDetail = useCallback(async (examId: string) => {
     if (!examId) return;
@@ -384,6 +433,15 @@ export function TeacherWorkspace({
     return () => clearInterval(interval);
   }, [selectedExamId, reviewData?.job.running, loadExamDetail, loadExamsAndMasters, onNotify]);
 
+  const toDatetimeLocalInput = (iso?: string, offsetHours = 0): string => {
+    const dt =
+      iso && !Number.isNaN(Date.parse(iso))
+        ? new Date(iso)
+        : new Date(Date.now() + offsetHours * 3600_000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  };
+
   const openCreateExamModal = () => {
     const activeAy = masters?.academicYears.find((a) => a.isActive) || masters?.academicYears[0];
     setEditingExamId(null);
@@ -399,6 +457,10 @@ export function TeacherWorkspace({
       useToken: true,
       kkm: 75,
       status: 'ongoing',
+      shuffleQuestions: false,
+      autoSchedule: false,
+      startLocal: toDatetimeLocalInput(undefined, 0),
+      endLocal: toDatetimeLocalInput(undefined, 2),
     });
     setShowExamModal(true);
   };
@@ -417,17 +479,51 @@ export function TeacherWorkspace({
       useToken: ex.useToken,
       kkm: ex.kkm,
       status: ex.status,
+      shuffleQuestions: Boolean(ex.shuffleQuestions),
+      autoSchedule: Boolean(ex.autoSchedule),
+      startLocal: toDatetimeLocalInput(ex.startAt, 0),
+      endLocal: toDatetimeLocalInput(ex.endAt, 2),
     });
     setShowExamModal(true);
   };
 
   const handleSaveExam = async (e: React.FormEvent) => {
     e.preventDefault();
+    const startAt = examForm.startLocal
+      ? new Date(examForm.startLocal).toISOString()
+      : new Date().toISOString();
+    const endAt = examForm.endLocal
+      ? new Date(examForm.endLocal).toISOString()
+      : new Date(Date.now() + 2 * 3600_000).toISOString();
+
+    if (examForm.autoSchedule && Date.parse(endAt) <= Date.parse(startAt)) {
+      onNotify('error', 'Jadwal tidak valid', 'Waktu selesai harus setelah waktu mulai.');
+      return;
+    }
+
+    const payload = {
+      title: examForm.title,
+      examType: examForm.examType,
+      subjectId: examForm.subjectId,
+      classId: examForm.classId,
+      departmentId: examForm.departmentId,
+      academicYearId: examForm.academicYearId,
+      durationMinutes: examForm.durationMinutes,
+      tokenCode: examForm.tokenCode,
+      useToken: examForm.useToken,
+      kkm: examForm.kkm,
+      status: examForm.autoSchedule && !editingExamId ? 'published' : examForm.status,
+      shuffleQuestions: examForm.shuffleQuestions,
+      autoSchedule: examForm.autoSchedule,
+      startAt,
+      endAt,
+    };
+
     try {
       if (editingExamId) {
         await apiRequest<{ exam: { id: string } }>(`/api/exams/${editingExamId}`, {
           method: 'PUT',
-          body: JSON.stringify(examForm),
+          body: JSON.stringify(payload),
         });
         onNotify('success', 'Ujian diperbarui', examForm.title);
         setShowExamModal(false);
@@ -438,7 +534,7 @@ export function TeacherWorkspace({
       } else {
         const res = await apiRequest<{ exam: { id: string } }>('/api/exams', {
           method: 'POST',
-          body: JSON.stringify(examForm),
+          body: JSON.stringify(payload),
         });
         onNotify('success', 'Ujian dibuat', examForm.title);
         setShowExamModal(false);
@@ -1075,6 +1171,15 @@ export function TeacherWorkspace({
               </select>
               <button
                 type="button"
+                onClick={() => setCloneSourceExam(selectedExam)}
+                title="Salin Ujian"
+                aria-label="Salin Ujian"
+                className="w-[42px] h-[42px] rounded-2xl ios-glass-subtle inline-flex items-center justify-center text-sky-600 dark:text-sky-400 ios-press"
+              >
+                <Copy className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
                 onClick={() => openEditExamModal(selectedExam)}
                 title="Ubah Ujian"
                 aria-label="Ubah Ujian"
@@ -1291,17 +1396,44 @@ export function TeacherWorkspace({
                           <td className="px-4 py-3 text-right font-mono tabular-nums">{ex.participantCount}</td>
                           <td className="px-4 py-3 text-right font-mono tabular-nums">{ex.ungradedCount}</td>
                           <td className="px-4 py-3 text-xs font-semibold text-sky-600 dark:text-sky-400">
-                            {ex.status === 'ongoing' && 'Berlangsung'}
-                            {ex.status === 'finished' && 'Selesai'}
-                            {ex.status === 'results_published' && 'Rilis'}
-                            {ex.status === 'draft' && 'Draf'}
-                            {ex.status === 'published' && 'Terjadwal'}
+                            <div>
+                              {ex.status === 'ongoing' && 'Berlangsung'}
+                              {ex.status === 'finished' && 'Selesai'}
+                              {ex.status === 'results_published' && 'Rilis'}
+                              {ex.status === 'draft' && 'Draf'}
+                              {ex.status === 'published' && 'Terjadwal'}
+                            </div>
+                            {(ex.shuffleQuestions || ex.autoSchedule) && (
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                {ex.shuffleQuestions && (
+                                  <span className="inline-flex items-center gap-0.5">
+                                    <Shuffle className="w-3 h-3" />
+                                    Acak
+                                  </span>
+                                )}
+                                {ex.autoSchedule && (
+                                  <span className="inline-flex items-center gap-0.5">
+                                    <Clock className="w-3 h-3" />
+                                    Otomatis
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td className="px-5 py-3 text-right">
                             <div
                               className="inline-flex items-center gap-1.5"
                               onClick={(e) => e.stopPropagation()}
                             >
+                              <button
+                                type="button"
+                                onClick={() => setCloneSourceExam(ex)}
+                                aria-label="Salin Ujian"
+                                title="Salin Ujian ke kelas/semester lain"
+                                className="w-9 h-9 rounded-xl ios-glass-subtle inline-flex items-center justify-center text-sky-600 dark:text-sky-400 ios-press"
+                              >
+                                <Copy className="w-4 h-4" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => openEditExamModal(ex)}
@@ -1407,6 +1539,32 @@ export function TeacherWorkspace({
         </>
       )}
 
+      {/* LEARNING MATERIALS PER CHAPTER TAB */}
+      {activeTab === 'materials' && (
+        <MaterialsManager
+          materials={materials}
+          subjects={masters?.subjects ?? []}
+          classes={masters?.classes ?? []}
+          defaultSubjectId={selectedExam?.subjectId}
+          loading={materialsLoading || loading}
+          onReload={loadMaterials}
+          onNotify={onNotify}
+          onAskConfirm={onAskConfirm}
+          onGenerateFromMaterial={(materialId) => {
+            if (!selectedExam) {
+              onNotify('info', 'Buat ujian terlebih dahulu', 'Tambahkan ujian di Beranda agar soal AI bisa disimpan ke Bank Soal.');
+              return;
+            }
+            if (onNavigateTab) {
+              onNavigateTab('builder', { generatorMaterialId: materialId });
+            } else {
+              setGeneratorMaterialId(materialId);
+              setShowAiGeneratorModal(true);
+            }
+          }}
+        />
+      )}
+
       {/* EXAM & QUESTION BUILDER + LIVE MONITOR TAB */}
       {activeTab === 'builder' && selectedExam && (
         <div className="space-y-6">
@@ -1448,6 +1606,25 @@ export function TeacherWorkspace({
                     <span>Hapus Semua Soal</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setShowQuestionBankModal(true)}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-2xl ios-glass-subtle text-slate-700 dark:text-slate-200 hover:bg-white/80 dark:hover:bg-white/10 ios-press whitespace-nowrap shrink-0"
+                >
+                  <Library className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                  <span>Bank Soal</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGeneratorMaterialId(null);
+                    setShowAiGeneratorModal(true);
+                  }}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-2xl bg-sky-600/12 text-sky-700 dark:text-sky-300 hover:bg-sky-600/20 ios-press whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>Buat Soal AI</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1782,12 +1959,33 @@ export function TeacherWorkspace({
                 </h3>
                 {reviewData.job.running ? (
                   <p className="text-xs font-mono tabular-nums text-sky-600 dark:text-sky-400">
-                    Memproses {reviewData.job.processed}/{reviewData.job.total}
+                    {(reviewData.job.queuePosition ?? 0) > 0
+                      ? `Antrean #${reviewData.job.queuePosition} · Menunggu giliran kelas lain`
+                      : `Memproses ${reviewData.job.processed}/${reviewData.job.total}`}
+                    {(reviewData.job.currentRetry ?? 0) > 0
+                      ? ` · Retry ${reviewData.job.currentRetry}/${reviewData.job.maxRetries ?? 3}`
+                      : ''}
+                    {(reviewData.job.retried ?? 0) > 0 && (reviewData.job.currentRetry ?? 0) === 0
+                      ? ` · ${reviewData.job.retried}x retry otomatis`
+                      : ''}
                   </p>
                 ) : (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {reviewData.attempts.length} peserta terkumpul
-                  </p>
+                  <div className="space-y-0.5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {reviewData.attempts.length} peserta terkumpul
+                      {(reviewData.job.failed ?? 0) > 0
+                        ? ` · ${reviewData.job.failed} gagal dikoreksi`
+                        : ''}
+                      {(reviewData.job.retried ?? 0) > 0
+                        ? ` · ${reviewData.job.retried}x retry otomatis`
+                        : ''}
+                    </p>
+                    {reviewData.job.lastError && (reviewData.job.failed ?? 0) > 0 && (
+                      <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                        Kendala terakhir: {reviewData.job.lastError}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -2286,14 +2484,60 @@ export function TeacherWorkspace({
                   className="min-h-[42px] px-3 py-2 text-sm font-mono uppercase rounded-2xl ios-input"
                 />
               </div>
-              <label className="flex items-center gap-2 text-xs">
-                <input
-                  type="checkbox"
-                  checked={examForm.useToken}
-                  onChange={(e) => setExamForm({ ...examForm, useToken: e.target.checked })}
-                />
-                <span>Wajibkan Token</span>
-              </label>
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={examForm.useToken}
+                    onChange={(e) => setExamForm({ ...examForm, useToken: e.target.checked })}
+                  />
+                  <span>Wajibkan Token</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={examForm.shuffleQuestions}
+                    onChange={(e) => setExamForm({ ...examForm, shuffleQuestions: e.target.checked })}
+                  />
+                  <span>Acak Urutan Soal per Siswa (terkunci selama ujian)</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={examForm.autoSchedule}
+                    onChange={(e) => setExamForm({ ...examForm, autoSchedule: e.target.checked })}
+                  />
+                  <span>Jadwal Buka &amp; Tutup Otomatis sesuai jam</span>
+                </label>
+              </div>
+              {examForm.autoSchedule && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Waktu Buka (Mulai)
+                    </span>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={examForm.startLocal}
+                      onChange={(e) => setExamForm({ ...examForm, startLocal: e.target.value })}
+                      className="w-full min-h-[42px] px-3 py-2 text-xs rounded-2xl ios-input"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Waktu Tutup (Selesai)
+                    </span>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={examForm.endLocal}
+                      onChange={(e) => setExamForm({ ...examForm, endLocal: e.target.value })}
+                      className="w-full min-h-[42px] px-3 py-2 text-xs rounded-2xl ios-input"
+                    />
+                  </label>
+                </div>
+              )}
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
@@ -2790,24 +3034,25 @@ export function TeacherWorkspace({
                     Klik tombol <span className="font-semibold">Buat Ujian</span> di bilah atas, lalu lengkapi Judul Ujian,
                     Jenis (Harian/PTS/PAS/Sumatif), Mata Pelajaran, Kelas, Durasi (menit), dan KKM.
                   </p>
-                  <p className="text-slate-500 dark:text-slate-400">
-                    Aktifkan opsi <span className="font-semibold">Wajib Token</span> dan bagikan kode token kepada siswa
-                    sesaat sebelum sesi dimulai untuk mencegah siswa mengakses soal terlalu dini.
-                  </p>
+                  <ul className="space-y-1 text-slate-600 dark:text-slate-300">
+                    <li><span className="font-semibold text-slate-900 dark:text-white">Wajib Token:</span> Bagikan kode token sesaat sebelum sesi dimulai agar siswa tidak mengakses soal terlalu dini.</li>
+                    <li><span className="font-semibold text-slate-900 dark:text-white">Acak Urutan Soal:</span> Nomor soal diacak per siswa dan dikunci otomatis selama ujian berlangsung untuk meminimalkan kecurangan.</li>
+                    <li><span className="font-semibold text-slate-900 dark:text-white">Jadwal Buka &amp; Tutup Otomatis:</span> Tetapkan jam mulai dan jam selesai agar status ujian terbuka dan berakhir sendiri tanpa klik manual. Sisa waktu siswa otomatis dibatasi hingga jam tutup ujian.</li>
+                  </ul>
                 </div>
                 <div className="p-4 rounded-2xl ios-glass-subtle space-y-1.5">
                   <h4 className="font-bold text-slate-900 dark:text-white">02. Memahami Status Ujian</h4>
                   <ul className="space-y-1.5 text-slate-600 dark:text-slate-300">
                     <li><span className="font-semibold text-slate-900 dark:text-white">Draf:</span> Ujian masih disusun dan belum terlihat oleh siswa.</li>
-                    <li><span className="font-semibold text-slate-900 dark:text-white">Terjadwal / Berlangsung:</span> Ujian aktif dan dapat dikerjakan oleh siswa di kelas terkait.</li>
-                    <li><span className="font-semibold text-slate-900 dark:text-white">Selesai:</span> Sesi ditutup; siswa tidak bisa memulai lagi, guru siap menjalankan koreksi AI.</li>
-                    <li><span className="font-semibold text-slate-900 dark:text-white">Rilis Nilai:</span> Skor akhir dan saran perbaikan tampil di portal nilai siswa.</li>
+                    <li><span className="font-semibold text-slate-900 dark:text-white">Terjadwal / Berlangsung:</span> Ujian aktif dan dapat dikerjakan oleh siswa di kelas terkait (menunggu jam buka bila jadwal otomatis aktif).</li>
+                    <li><span className="font-semibold text-slate-900 dark:text-white">Selesai:</span> Sesi ditutup otomatis atau manual; siswa tidak bisa memulai lagi, guru siap menjalankan koreksi AI.</li>
+                    <li><span className="font-semibold text-slate-900 dark:text-white">Rilis Nilai:</span> Skor akhir, saran perbaikan, dan tautan materi remedial tampil di portal nilai siswa.</li>
                   </ul>
                 </div>
                 <div className="p-4 rounded-2xl ios-glass-subtle space-y-1.5">
-                  <h4 className="font-bold text-slate-900 dark:text-white">03. Mengubah &amp; Menghapus Ujian</h4>
+                  <h4 className="font-bold text-slate-900 dark:text-white">03. Salin, Ubah &amp; Menghapus Ujian</h4>
                   <p className="text-slate-600 dark:text-slate-300">
-                    Gunakan tombol ikon pensil untuk memperbarui detail ujian. Untuk menghapus ujian, pilih salah satu cara berikut:
+                    Klik ikon <span className="font-semibold text-slate-900 dark:text-white">Salin</span> untuk menduplikasi ujian beserta seluruh soal, gambar, kunci jawaban, dan rubriknya ke kelas atau semester lain tanpa input ulang (status awal otomatis Draf dengan token baru). Gunakan ikon pensil untuk memperbarui detail ujian.
                   </p>
                   <ul className="space-y-1.5 text-slate-600 dark:text-slate-300">
                     <li><span className="font-semibold text-slate-900 dark:text-white">Hapus satuan:</span> Klik ikon tempat sampah pada kartu ujian terkait.</li>
@@ -2815,7 +3060,7 @@ export function TeacherWorkspace({
                     <li><span className="font-semibold text-slate-900 dark:text-white">Hapus sekaligus:</span> Klik <span className="font-semibold text-slate-900 dark:text-white">Hapus Semua</span> untuk membersihkan daftar ujian milik Anda.</li>
                   </ul>
                   <p className="text-slate-500 dark:text-slate-400">
-                    Guru hanya dapat menghapus ujian buatannya sendiri. Menghapus ujian akan ikut menghapus seluruh soal, file gambar soal, jawaban, serta hasil koreksi terkait secara permanen.
+                    Guru hanya dapat mengubah atau menghapus ujian buatannya sendiri. Menghapus ujian akan ikut menghapus seluruh soal, file gambar soal, jawaban, serta hasil koreksi terkait secara permanen.
                   </p>
                 </div>
               </div>
@@ -2845,7 +3090,19 @@ export function TeacherWorkspace({
                   </p>
                 </div>
                 <div className="p-4 rounded-2xl ios-glass-subtle space-y-1.5">
-                  <h4 className="font-bold text-slate-900 dark:text-white">04. Menghapus Soal (Satuan, Terpilih, atau Semua)</h4>
+                  <h4 className="font-bold text-slate-900 dark:text-white">04. Bahan Belajar per Bab &amp; Buat Soal AI</h4>
+                  <p className="text-slate-600 dark:text-slate-300">
+                    Unggah bahan belajar per bab (PDF teks, DOCX, TXT/MD/CSV maks. 5 MB atau tempel teks) di menu <span className="font-semibold text-slate-900 dark:text-white">Bahan Belajar</span>. Dari <span className="font-semibold text-slate-900 dark:text-white">Bank Soal</span>, klik <span className="font-semibold text-slate-900 dark:text-white">Buat Soal AI</span> untuk menyusun draf soal, kunci jawaban, dan 4 kriteria rubrik (100%) otomatis—wajib Anda tinjau dan dapat diedit sebelum disimpan. Aktifkan opsi <span className="font-semibold">Bagikan ke Siswa</span> agar bab tersebut tampil di tab Materi siswa dan tautan remedial nilai.
+                  </p>
+                </div>
+                <div className="p-4 rounded-2xl ios-glass-subtle space-y-1.5">
+                  <h4 className="font-bold text-slate-900 dark:text-white">05. Bank Soal Lintas Ujian (Pakai Ulang Soal)</h4>
+                  <p className="text-slate-600 dark:text-slate-300">
+                    Di toolbar penyusunan soal ujian, klik <span className="font-semibold text-slate-900 dark:text-white">Bank Soal</span> untuk mencari soal dari ujian lain milik Anda (atau seluruh ujian bagi Admin) berdasarkan mata pelajaran, tingkat kesulitan, atau kata kunci. Centang soal yang diinginkan lalu impor sekali klik lengkap dengan kunci jawaban, gambar, dan rubriknya.
+                  </p>
+                </div>
+                <div className="p-4 rounded-2xl ios-glass-subtle space-y-1.5">
+                  <h4 className="font-bold text-slate-900 dark:text-white">06. Menghapus Soal (Satuan, Terpilih, atau Semua)</h4>
                   <ul className="space-y-1.5 text-slate-600 dark:text-slate-300">
                     <li><span className="font-semibold text-slate-900 dark:text-white">Hapus satuan:</span> Klik ikon tempat sampah pada kartu soal yang ingin dihapus.</li>
                     <li><span className="font-semibold text-slate-900 dark:text-white">Hapus beberapa:</span> Centang beberapa soal lalu klik <span className="font-semibold text-slate-900 dark:text-white">Hapus Terpilih</span>.</li>
@@ -2861,12 +3118,12 @@ export function TeacherWorkspace({
             {guideSection === 'grading' && (
               <div className="space-y-3 text-xs sm:text-sm leading-relaxed text-slate-700 dark:text-slate-200">
                 <div className="p-4 rounded-2xl ios-glass-subtle space-y-1.5">
-                  <h4 className="font-bold text-slate-900 dark:text-white">01. Menjalankan Koreksi AI</h4>
+                  <h4 className="font-bold text-slate-900 dark:text-white">01. Antrean Koreksi AI &amp; Retry Otomatis</h4>
                   <p className="text-slate-600 dark:text-slate-300">
-                    Buka menu <span className="font-semibold text-slate-900 dark:text-white">Koreksi AI</span>, pilih ujian, lalu klik <span className="font-semibold">Proses Koreksi AI</span>. AI menilai makna konsep dan cara penyelesaian alternatif siswa murni berdasarkan teks pertanyaan, <span className="font-semibold text-slate-900 dark:text-white">kunci jawaban guru</span>, dan bobot rubrik, lengkap dengan daftar poin benar dan poin yang terlewat.
+                    Buka menu <span className="font-semibold text-slate-900 dark:text-white">Koreksi AI</span>, pilih ujian, lalu klik <span className="font-semibold">Koreksi AI</span>. Jika beberapa kelas diproses bersamaan, sistem menata pekerjaan dalam <span className="font-semibold text-slate-900 dark:text-white">antrean berurutan</span> dan menampilkan posisi antrean. Saat model AI sibuk atau terjadi gangguan sementara (batas laju/timeout), sistem otomatis mencoba ulang hingga <span className="font-semibold text-slate-900 dark:text-white">3 kali</span> dengan jeda bertahap.
                   </p>
                   <p className="text-slate-500 dark:text-slate-400">
-                    Catatan model AI: Jika <span className="font-semibold">Gemini 4 Hydrogen (Akurat)</span> sedang sibuk atau lambat saat mengoreksi banyak jawaban, Admin dapat beralih ke <span className="font-semibold">Gemini 3.1 Flash Lite (Cepat)</span> melalui menu <span className="font-semibold">Mesin AI &amp; Kuota</span>.
+                    AI menilai murni berdasarkan teks pertanyaan, <span className="font-semibold">kunci jawaban guru</span>, dan bobot rubrik (tidak membaca gambar soal). Jika muncul peringatan kendala kuota harian atau konfigurasi kunci API, proses berhenti otomatis dan pesan kendala tampil di bagian atas halaman. Admin dapat mengganti model AI di menu <span className="font-semibold">Mesin AI &amp; Kuota</span>.
                   </p>
                 </div>
                 <div className="p-4 rounded-2xl ios-glass-subtle space-y-1.5">
@@ -2930,6 +3187,55 @@ export function TeacherWorkspace({
           </div>
         </div>
       )}
+      {selectedExam && (
+        <AiQuestionGeneratorModal
+          open={showAiGeneratorModal}
+          examId={selectedExam.id}
+          examTitle={selectedExam.title}
+          examSubjectId={selectedExam.subjectId}
+          materials={materials}
+          preselectedMaterialId={generatorMaterialId}
+          onClose={() => {
+            setShowAiGeneratorModal(false);
+            setGeneratorMaterialId(null);
+          }}
+          onSaved={async () => {
+            await loadExamDetail(selectedExam.id);
+            await loadExamsAndMasters();
+            onExamsChanged?.();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+      {selectedExam && (
+        <QuestionBankModal
+          open={showQuestionBankModal}
+          targetExamId={selectedExam.id}
+          targetExamTitle={selectedExam.title}
+          targetSubjectId={selectedExam.subjectId}
+          subjects={masters?.subjects ?? []}
+          onClose={() => setShowQuestionBankModal(false)}
+          onImported={async () => {
+            await loadExamDetail(selectedExam.id);
+            await loadExamsAndMasters();
+            onExamsChanged?.();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+      <CloneExamModal
+        source={cloneSourceExam}
+        classes={masters?.classes ?? []}
+        academicYears={masters?.academicYears ?? []}
+        onClose={() => setCloneSourceExam(null)}
+        onCloned={async (newExamId) => {
+          setSelectedExamId(newExamId);
+          await loadExamsAndMasters();
+          await loadExamDetail(newExamId);
+          onExamsChanged?.();
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 }
