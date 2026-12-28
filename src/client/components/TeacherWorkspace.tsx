@@ -42,6 +42,7 @@ import { MaterialsManager, type EnrichedMaterial } from './MaterialsManager.tsx'
 import { AiQuestionGeneratorModal } from './AiQuestionGeneratorModal.tsx';
 import { QuestionBankModal } from './QuestionBankModal.tsx';
 import { CloneExamModal } from './CloneExamModal.tsx';
+import { ExamAnalysisPanel, type AnalysisReportShape } from './ExamAnalysisPanel.tsx';
 import type { ConfirmDialogState } from './ToastAndModal.tsx';
 import type {
   AcademicYear,
@@ -125,6 +126,8 @@ interface ReportData {
     passCount: number;
     passRate: number;
   };
+  comprehensionDistribution: AnalysisReportShape['comprehensionDistribution'];
+  analysisInsights: AnalysisReportShape['analysisInsights'];
   studentRows: Array<{
     studentId: string;
     studentName: string;
@@ -135,25 +138,25 @@ interface ReportData {
     percentageScore: number;
     passedKkm: boolean;
     submittedAt: string | null;
+    comprehensionLevel: AnalysisReportShape['studentRows'][number]['comprehensionLevel'];
+    comprehensionLabel: string;
+    avgSubstancePercent: number | null;
+    weakestQuestionNumber: number | null;
+    weakestQuestionPercent: number | null;
+    weakestIndicator: string;
     perQuestion: Array<{
       questionId: string;
       questionNumber: number;
       maxScore: number;
       aiScore: number;
       finalScore: number;
+      percent: number;
+      isBlank: boolean;
+      substanceMatchPercent: number | null;
+      needsManualReview: boolean;
     }>;
   }>;
-  questionAnalysis: Array<{
-    questionId: string;
-    number: number;
-    prompt: string;
-    competencyIndicator: string;
-    weight: number;
-    difficulty: string;
-    averagePercent: number;
-    belowKkmCount: number;
-    needsRemedial: boolean;
-  }>;
+  questionAnalysis: AnalysisReportShape['questionAnalysis'];
   remedialTopics: Array<{
     questionNumber: number;
     competencyIndicator: string;
@@ -848,7 +851,10 @@ export function TeacherWorkspace({
         'Skor Akhir Guru': r.totalFinalScore,
         'Skor Maksimal': r.maxPossibleScore,
         'Nilai Akhir (%)': r.percentageScore,
+        'Tingkat Pemahaman': r.comprehensionLabel,
+        'Rata-rata Substansi AI (%)': r.avgSubstancePercent ?? '-',
         'Status KKM': r.passedKkm ? 'Tuntas' : 'Remedial',
+        'Fokus Perbaikan': r.weakestQuestionNumber !== null ? `Soal #${r.weakestQuestionNumber} (${r.weakestQuestionPercent}%)` : '-',
       };
       r.perQuestion.forEach((pq) => {
         row[`Soal ${pq.questionNumber} (Maks ${pq.maxScore})`] = pq.finalScore;
@@ -861,10 +867,18 @@ export function TeacherWorkspace({
       Pertanyaan: q.prompt,
       'Indikator Kompetensi': q.competencyIndicator,
       Bobot: q.weight,
-      Kesulitan: q.difficulty,
+      'Target Kesulitan Guru': q.difficulty,
       'Rata-rata Capaian (%)': q.averagePercent,
+      'Indeks Kesukaran (P)': q.difficultyIndex,
+      'Kesulitan Aktual': q.empiricalDifficultyLabel,
+      'Kesesuaian Target': q.difficultyAlignment === 'sesuai' ? 'Sesuai' : q.difficultyAlignment === 'lebih_sulit' ? 'Lebih Sulit' : q.difficultyAlignment === 'lebih_mudah' ? 'Lebih Mudah' : '-',
+      'Daya Pembeda (D)': q.discriminationIndex ?? '-',
+      'Kategori Daya Pembeda': q.discriminationLabel,
+      'Simpangan Baku (%)': q.stdDevPercent,
+      'Jawaban Kosong': q.emptyCount,
       'Siswa di Bawah KKM': q.belowKkmCount,
       'Perlu Remedial': q.needsRemedial ? 'Ya' : 'Tidak',
+      'Poin Terlewat Terbanyak': q.topMissingConcepts.map((m) => `${m.label} (${m.count}x)`).join('; ') || '-',
     }));
 
     const ws1 = XLSX.utils.json_to_sheet(studentSheetData);
@@ -2329,6 +2343,8 @@ export function TeacherWorkspace({
               />
             </div>
           </div>
+
+          <ExamAnalysisPanel report={report} darkMode={darkMode} />
 
           <div className="rounded-3xl ios-glass overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200/60 dark:border-white/10">

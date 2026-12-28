@@ -3856,22 +3856,68 @@ async function startServer() {
     const questions = db.questions.filter((q) => q.examId === exam.id).sort((a, b) => a.number - b.number);
     const attempts = db.examAttempts.filter((a) => a.examId === exam.id && a.status !== 'in_progress');
 
+    const highCutoff = Math.max(85, exam.kkm);
+    const partialCutoff = Math.max(0, exam.kkm - 15);
+    type ComprehensionKey = 'sangat_paham' | 'paham' | 'cukup_paham' | 'perlu_bimbingan';
+
+    const classifyComprehension = (pct: number): { key: ComprehensionKey; label: string } => {
+      if (pct >= highCutoff) return { key: 'sangat_paham', label: 'Sangat Paham' };
+      if (pct >= exam.kkm) return { key: 'paham', label: 'Paham' };
+      if (pct >= partialCutoff) return { key: 'cukup_paham', label: 'Cukup Paham' };
+      return { key: 'perlu_bimbingan', label: 'Perlu Bimbingan' };
+    };
+
+    const normalizeTargetDifficulty = (raw: string): 'mudah' | 'sedang' | 'sulit' => {
+      const lower = (raw || '').toLowerCase();
+      if (lower.includes('mudah')) return 'mudah';
+      if (lower.includes('sulit') || lower.includes('sukar') || lower.includes('hots')) return 'sulit';
+      return 'sedang';
+    };
+
+    const difficultyRank: Record<'mudah' | 'sedang' | 'sulit', number> = {
+      mudah: 1,
+      sedang: 2,
+      sulit: 3,
+    };
+
     const studentRows = attempts.map((att) => {
       recalculateAttemptResult(att.id);
       const stu = db.users.find((u) => u.id === att.studentId);
       const resRow = db.examResults.find((r) => r.attemptId === att.id);
+      const substanceValues: number[] = [];
+
       const perQuestion = questions.map((q) => {
         const ans = db.studentAnswers.find((a) => a.attemptId === att.id && a.questionId === q.id);
         const ev = ans ? db.aiEvaluations.find((e) => e.studentAnswerId === ans.id) : undefined;
         const rev = ans ? db.teacherReviews.find((r) => r.studentAnswerId === ans.id) : undefined;
+        const finalScore = rev ? rev.finalScore : ev?.aiScore ?? 0;
+        const pct = q.weight > 0 ? Number(((finalScore / q.weight) * 100).toFixed(1)) : 0;
+        const isBlank = !ans || ans.answerText.trim().length === 0;
+        if (ev && !isBlank) {
+          substanceValues.push(ev.substanceMatchPercent);
+        }
         return {
           questionId: q.id,
           questionNumber: q.number,
           maxScore: q.weight,
           aiScore: ev?.aiScore ?? 0,
-          finalScore: rev ? rev.finalScore : ev?.aiScore ?? 0,
+          finalScore,
+          percent: pct,
+          isBlank,
+          substanceMatchPercent: ev ? ev.substanceMatchPercent : null,
+          needsManualReview: Boolean(ev?.needsManualReview),
         };
       });
+
+      const pctScore = resRow?.percentageScore ?? 0;
+      const tier = classifyComprehension(pctScore);
+      const weakest = perQuestion.length
+        ? [...perQuestion].sort((a, b) => a.percent - b.percent)[0]
+        : null;
+      const weakestQ = weakest ? questions.find((q) => q.id === weakest.questionId) : null;
+      const avgSubstancePercent = substanceValues.length
+        ? Number((substanceValues.reduce((a, b) => a + b, 0) / substanceValues.length).toFixed(1))
+        : null;
 
       return {
         studentId: stu?.id ?? att.studentId,
@@ -3880,9 +3926,15 @@ async function startServer() {
         totalAiScore: resRow?.totalAiScore ?? 0,
         totalFinalScore: resRow?.totalFinalScore ?? 0,
         maxPossibleScore: resRow?.maxPossibleScore ?? 100,
-        percentageScore: resRow?.percentageScore ?? 0,
+        percentageScore: pctScore,
         passedKkm: resRow?.passedKkm ?? false,
         submittedAt: att.submittedAt,
+        comprehensionLevel: tier.key,
+        comprehensionLabel: tier.label,
+        avgSubstancePercent,
+        weakestQuestionNumber: weakest ? weakest.questionNumber : null,
+        weakestQuestionPercent: weakest ? weakest.percent : null,
+        weakestIndicator: weakestQ?.competencyIndicator || '',
         perQuestion,
       };
     });
@@ -3894,13 +3946,161 @@ async function startServer() {
     const passCount = studentRows.filter((r) => r.passedKkm).length;
     const passRate = studentRows.length ? Number(((passCount / studentRows.length) * 100).toFixed(1)) : 0;
 
+    // Comprehension distribution across class
+    const comprehensionCounts: Record<ComprehensionKey, number> = {
+      sangat_paham: 0,
+      paham: 0,
+      cukup_paham: 0,
+      perlu_bimbingan: 0,
+    };
+    for (const r of studentRows) {
+      comprehensionCounts[r.comprehensionLevel] += 1;
+    }
+
+    const totalParticipants = studentRows.length;
+    const comprehensionDistribution = [
+      {
+        key: 'sangat_paham' as const,
+        label: 'Sangat Paham',
+        rangeLabel: `≥ ${highCutoff}%`,
+        count: comprehensionCounts.sangat_paham,
+        percent: totalParticipants ? Number(((comprehensionCounts.sangat_paham / totalParticipants) * 100).toFixed(1)) : 0,
+      },
+      {
+        key: 'paham' as const,
+        label: 'Paham',
+        rangeLabel: exam.kkm < highCutoff ? `${exam.kkm}–${highCutoff - 1}%` : `${exam.kkm}%`,
+        count: comprehensionCounts.paham,
+        percent: totalParticipants ? Number(((comprehensionCounts.paham / totalParticipants) * 100).toFixed(1)) : 0,
+      },
+      {
+        key: 'cukup_paham' as const,
+        label: 'Cukup Paham',
+        rangeLabel: `${partialCutoff}–${Math.max(partialCutoff, exam.kkm - 1)}%`,
+        count: comprehensionCounts.cukup_paham,
+        percent: totalParticipants ? Number(((comprehensionCounts.cukup_paham / totalParticipants) * 100).toFixed(1)) : 0,
+      },
+      {
+        key: 'perlu_bimbingan' as const,
+        label: 'Perlu Bimbingan',
+        rangeLabel: `< ${partialCutoff}%`,
+        count: comprehensionCounts.perlu_bimbingan,
+        percent: totalParticipants ? Number(((comprehensionCounts.perlu_bimbingan / totalParticipants) * 100).toFixed(1)) : 0,
+      },
+    ];
+
+    // Sort students once for upper/lower 27% discrimination index (D)
+    const sortedByTotal = [...studentRows].sort((a, b) => b.percentageScore - a.percentageScore);
+    const canComputeDiscrimination = totalParticipants >= 4;
+    const groupSize = canComputeDiscrimination ? Math.max(1, Math.round(totalParticipants * 0.27)) : 0;
+    const upperGroup = canComputeDiscrimination ? sortedByTotal.slice(0, groupSize) : [];
+    const lowerGroup = canComputeDiscrimination ? sortedByTotal.slice(-groupSize) : [];
+
+    const missingOverallBuckets: Array<{
+      questionNumber: number;
+      concept: string;
+      count: number;
+    }> = [];
+
     const questionAnalysis = questions.map((q) => {
-      const qScores = studentRows.map((r) => {
-        const found = r.perQuestion.find((pq) => pq.questionId === q.id);
-        return found ? (found.finalScore / q.weight) * 100 : 0;
-      });
-      const avgPct = qScores.length ? Number((qScores.reduce((a, b) => a + b, 0) / qScores.length).toFixed(1)) : 0;
-      const belowKkmCount = qScores.filter((s) => s < exam.kkm).length;
+      const qEntries = studentRows.map((r) => r.perQuestion.find((pq) => pq.questionId === q.id));
+      const qScoresPct = qEntries.map((found) => (found ? found.percent : 0));
+      const avgPct = qScoresPct.length ? Number((qScoresPct.reduce((a, b) => a + b, 0) / qScoresPct.length).toFixed(1)) : 0;
+      const belowKkmCount = qScoresPct.filter((s) => s < exam.kkm).length;
+      const emptyCount = qEntries.filter((found) => !found || found.isBlank).length;
+      const difficultyIndex = qScoresPct.length ? Number((avgPct / 100).toFixed(2)) : 0;
+
+      // Standard deviation of percentage scores on this item
+      const variance = qScoresPct.length
+        ? qScoresPct.reduce((acc, s) => acc + Math.pow(s - avgPct, 2), 0) / qScoresPct.length
+        : 0;
+      const stdDevPercent = Number(Math.sqrt(variance).toFixed(1));
+
+      // Empirical difficulty classification (classic index P)
+      let empiricalDifficulty: 'mudah' | 'sedang' | 'sulit' | 'belum_ada_data' = 'belum_ada_data';
+      let empiricalDifficultyLabel = 'Belum Ada Data';
+      if (qScoresPct.length > 0) {
+        if (difficultyIndex >= 0.71) {
+          empiricalDifficulty = 'mudah';
+          empiricalDifficultyLabel = 'Mudah';
+        } else if (difficultyIndex >= 0.31) {
+          empiricalDifficulty = 'sedang';
+          empiricalDifficultyLabel = 'Sedang';
+        } else {
+          empiricalDifficulty = 'sulit';
+          empiricalDifficultyLabel = 'Sulit';
+        }
+      }
+
+      // Target vs empirical alignment
+      const targetNorm = normalizeTargetDifficulty(q.difficulty);
+      let difficultyAlignment: 'sesuai' | 'lebih_sulit' | 'lebih_mudah' | 'belum_ada_data' = 'belum_ada_data';
+      if (empiricalDifficulty !== 'belum_ada_data') {
+        const diffDelta = difficultyRank[empiricalDifficulty] - difficultyRank[targetNorm];
+        if (diffDelta === 0) difficultyAlignment = 'sesuai';
+        else if (diffDelta > 0) difficultyAlignment = 'lebih_sulit';
+        else difficultyAlignment = 'lebih_mudah';
+      }
+
+      // Discrimination Index D (upper 27% vs lower 27%)
+      let discriminationIndex: number | null = null;
+      let discriminationLabel = 'Min. 4 siswa';
+      if (canComputeDiscrimination && q.weight > 0) {
+        const upperMean =
+          upperGroup.reduce((sum, r) => {
+            const pq = r.perQuestion.find((item) => item.questionId === q.id);
+            return sum + (pq ? pq.finalScore / q.weight : 0);
+          }, 0) / upperGroup.length;
+        const lowerMean =
+          lowerGroup.reduce((sum, r) => {
+            const pq = r.perQuestion.find((item) => item.questionId === q.id);
+            return sum + (pq ? pq.finalScore / q.weight : 0);
+          }, 0) / lowerGroup.length;
+        discriminationIndex = Number(Math.max(-1, Math.min(1, upperMean - lowerMean)).toFixed(2));
+        if (discriminationIndex >= 0.4) discriminationLabel = 'Sangat Baik';
+        else if (discriminationIndex >= 0.3) discriminationLabel = 'Baik';
+        else if (discriminationIndex >= 0.2) discriminationLabel = 'Cukup';
+        else discriminationLabel = 'Perlu Revisi';
+      }
+
+      // Per-question comprehension counts
+      const qMasteryCounts: Record<ComprehensionKey, number> = {
+        sangat_paham: 0,
+        paham: 0,
+        cukup_paham: 0,
+        perlu_bimbingan: 0,
+      };
+      for (const pctVal of qScoresPct) {
+        qMasteryCounts[classifyComprehension(pctVal).key] += 1;
+      }
+
+      // Aggregate most-missed concepts from AI evaluations on this question
+      const conceptCounter = new Map<string, { label: string; count: number }>();
+      for (const att of attempts) {
+        const ans = db.studentAnswers.find((a) => a.attemptId === att.id && a.questionId === q.id);
+        if (!ans) continue;
+        const ev = db.aiEvaluations.find((e) => e.studentAnswerId === ans.id);
+        if (!ev || !Array.isArray(ev.missingParts)) continue;
+        for (const rawPart of ev.missingParts) {
+          const clean = String(rawPart || '').trim();
+          if (clean.length < 4) continue;
+          const key = clean.toLowerCase();
+          const prev = conceptCounter.get(key);
+          if (prev) prev.count += 1;
+          else conceptCounter.set(key, { label: clean, count: 1 });
+        }
+      }
+      const topMissingConcepts = Array.from(conceptCounter.values())
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 3);
+      for (const mc of topMissingConcepts) {
+        missingOverallBuckets.push({
+          questionNumber: q.number,
+          concept: mc.label,
+          count: mc.count,
+        });
+      }
+
       return {
         questionId: q.id,
         number: q.number,
@@ -3908,9 +4108,20 @@ async function startServer() {
         competencyIndicator: q.competencyIndicator,
         weight: q.weight,
         difficulty: q.difficulty,
+        targetDifficultyNormalized: targetNorm,
         averagePercent: avgPct,
+        difficultyIndex,
+        empiricalDifficulty,
+        empiricalDifficultyLabel,
+        difficultyAlignment,
+        discriminationIndex,
+        discriminationLabel,
+        stdDevPercent,
+        emptyCount,
         belowKkmCount,
         needsRemedial: avgPct < exam.kkm,
+        comprehensionCounts: qMasteryCounts,
+        topMissingConcepts,
       };
     });
 
@@ -3921,6 +4132,34 @@ async function startServer() {
         competencyIndicator: qa.competencyIndicator,
         averagePercent: qa.averagePercent,
       }));
+
+    const questionsWithData = questionAnalysis.filter((qa) => qa.empiricalDifficulty !== 'belum_ada_data');
+    const hardest = questionsWithData.length
+      ? [...questionsWithData].sort((a, b) => a.difficultyIndex - b.difficultyIndex)[0]
+      : null;
+    const easiest = questionsWithData.length
+      ? [...questionsWithData].sort((a, b) => b.difficultyIndex - a.difficultyIndex)[0]
+      : null;
+    const misalignedCount = questionsWithData.filter((qa) => qa.difficultyAlignment !== 'sesuai').length;
+    const weakRevisionCount = questionAnalysis.filter(
+      (qa) => qa.discriminationIndex !== null && qa.discriminationIndex < 0.2
+    ).length;
+    const empiricalCounts = {
+      mudah: questionsWithData.filter((qa) => qa.empiricalDifficulty === 'mudah').length,
+      sedang: questionsWithData.filter((qa) => qa.empiricalDifficulty === 'sedang').length,
+      sulit: questionsWithData.filter((qa) => qa.empiricalDifficulty === 'sulit').length,
+    };
+    const classComprehensionRate = totalParticipants
+      ? Number(
+          (
+            ((comprehensionCounts.sangat_paham + comprehensionCounts.paham) / totalParticipants) *
+            100
+          ).toFixed(1)
+        )
+      : 0;
+    const topMissingOverall = missingOverallBuckets
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 4);
 
     res.json({
       exam: {
@@ -3938,6 +4177,21 @@ async function startServer() {
         lowestScore,
         passCount,
         passRate,
+      },
+      comprehensionDistribution,
+      analysisInsights: {
+        classComprehensionRate,
+        highCutoff,
+        partialCutoff,
+        hardestQuestionNumber: hardest ? hardest.number : null,
+        hardestQuestionPercent: hardest ? hardest.averagePercent : null,
+        easiestQuestionNumber: easiest ? easiest.number : null,
+        easiestQuestionPercent: easiest ? easiest.averagePercent : null,
+        misalignedCount,
+        weakRevisionCount,
+        empiricalCounts,
+        canComputeDiscrimination,
+        topMissingOverall,
       },
       studentRows,
       questionAnalysis,
